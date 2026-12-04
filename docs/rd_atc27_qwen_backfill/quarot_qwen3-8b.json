@@ -1,0 +1,18 @@
+{
+  "method": "quarot",
+  "model": "qwen3-8b",
+  "status": "collapsed",
+  "kv_bits": 4,
+  "avg_linear_bits": 4.005,
+  "wiki": 43888.78,
+  "c4": null,
+  "mmlu_lim25": null,
+  "zeroshot_lim25": null,
+  "cmd": "run_quarot.py --model /home/luofan/models/Qwen3-8B --out quarot_qwen3-8b.json (venv peers/quarot python3.12, tf 4.48.1); internally main.py --rotate --a_bits 4 --v_bits 4 --k_bits 4 --w_bits 4 --w_clip --k_asym --v_asym --nsamples 128",
+  "harness": "QuaRot W4A4KV4 as-shipped (refquant/run_quarot.py): GPTQ W4 per-channel + per-token sym A4 + asym KV4 g=head_dim + random Hadamard rotation, fake-quant, scored under our 2048-chunk add_special_tokens=False evaluator",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0) GPU0, container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "anchor_gate": "BF16 Qwen3-8B wiki 9.725 (reference). QuaRot wiki = 43888.78 — catastrophic numerical collapse (~4800x bf16).",
+  "raw_server_path": "/home/luofan/atc27/quarot_qwen3-8b.json",
+  "note": "COLLAPSED — QuaRot ran to completion (36-layer rotation + GPTQ) but its model loader forces Qwen3 weights into a LlamaForCausalLM shell (warning: 'using a model of type qwen3 to instantiate a model of type llama ... can yield errors'). QuaRot's Hadamard rotation-fusion pipeline assumes the Llama block structure and does NOT handle Qwen3's QK-Norm (per-head RMSNorm on q/k before RoPE), so the rotation destroys the model numerically → wiki PPL 43888.78 vs bf16 ~9.7. Same failure class as SharQ (42804) and ARCQuant on Qwen3: the competitors' Llama-wired rotation pipelines do not generalize to the Qwen3 QK-Norm architecture. Faithful negative result, recorded without algorithm modification per spec."
+}
