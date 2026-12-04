@@ -1,0 +1,17 @@
+{
+  "method": "micromix",
+  "model": "qwen3-8b",
+  "status": "unsupported",
+  "kv_bits": 16,
+  "avg_linear_bits": null,
+  "wiki": null,
+  "c4": null,
+  "mmlu_lim25": null,
+  "zeroshot_lim25": null,
+  "cmd": "rd_newacc_peer.py --peer micromix --repo .../micromix/MicroMix --model .../Qwen3-8B --quant NVFP4 (venv_mm, tf==4.50.0 as MicroMix requires); act-scales via get_act_scales(AutoModelForCausalLM)",
+  "harness": "MicroMix as-shipped (model/model_utils.reorder_model_llama + qQwenLayer.QQwen2DecoderLayer + mixedgemm p4/p6/p8 kernels), pinned transformers==4.50.0 (requirements.txt)",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0) GPU0, container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "note": "UNSUPPORTED — hard version deadlock, not an algorithm collapse. MicroMix's shipped layer wrappers (qQwenLayer imports transformers.models.qwen2.modeling_qwen2.Qwen2DecoderLayer + modeling_utils.ALL_ATTENTION_FUNCTIONS) and its mixedgemm kernels pin transformers==4.50.0. But tf 4.50.0 does NOT recognize the `qwen3` architecture (needs tf>=4.51): `ValueError: The checkpoint you are trying to load has model type qwen3 but Transformers does not recognize this architecture`. Upgrading transformers to load Qwen3 would break MicroMix's own Qwen2-based layer wrappers + kernel compatibility — i.e. the as-shipped MicroMix cannot be run on Qwen3 without re-authoring its model handling (QK-Norm/Qwen3DecoderLayer), which spec forbids (no algorithm modification). Additionally MicroMix only ships a Qwen2 decoder-layer wrapper; Qwen3's QK-Norm has no path. Recorded as a faithful negative result.",
+  "error_verbatim": "ValueError: The checkpoint you are trying to load has model type `qwen3` but Transformers does not recognize this architecture (venv_mm transformers 4.50.0); earlier with venv_acl44 (tf 4.45.2): ImportError: cannot import name 'ALL_ATTENTION_FUNCTIONS' from 'transformers.modeling_utils'"
+}

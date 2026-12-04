@@ -1,0 +1,24 @@
+{
+  "method": "fp8_w8a8",
+  "model": "qwen3-14b",
+  "status": "ok",
+  "kv_bits": 16,
+  "avg_linear_bits": 8.01,
+  "wiki": 8.6602,
+  "c4": 12.0414,
+  "mmlu_lim25": 79.79,
+  "zeroshot_lim25": null,
+  "mmlu_groups": {
+    "mmlu_stem": 76.84,
+    "mmlu_humanities": 81.23,
+    "mmlu_social_sciences": 84.33,
+    "mmlu_other": 78.46
+  },
+  "cmd": "PPL: promix/scripts/rd_qwenmid_vllm_ppl.py --model .../Qwen3-14B-fp8 --seqlen 2048 --c4_nsamples 256 --c4_seed 0 ; MMLU: lm_eval --model vllm --model_args pretrained=.../Qwen3-14B-fp8,gpu_memory_utilization=0.85,max_model_len=4096 --tasks mmlu --num_fewshot 5 --limit 25 --batch_size auto",
+  "harness": "FP8 ckpt via llm-compressor 0.14 oneshot QuantizationModifier(targets=Linear,scheme=FP8_DYNAMIC,ignore=lm_head) [make_fp8_oneshot.py, loaded from hf_cache Qwen/Qwen3-14B offline]; PPL via rd_qwenmid_vllm_ppl.py; MMLU via lm-eval vllm backend lim25 (identical harness to committed NVFP4-qwen3 cells)",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0) GPU1, container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "anchor_gate": "BF16 Qwen3-14B wiki 8.646/c4 12.01/mmlu 80.63 (docs/rd_metricsweep_data/qwen3-14b_bf16.json); FP8 all metrics near-lossless (wiki +0.014, c4 +0.031, mmlu -0.84 within noise) — sanity-gate PASS",
+  "raw_server_path": "/home/luofan/atc27/fp8_qwen3-14b_ppl.json + fp8_qwen3-14b_mmlu/",
+  "note": "FP8 W8A8 (per-channel sym fp8 e4m3 weights, dynamic per-token activations, lm_head fp16). Qwen3 QK-Norm layers are RMSNorm not Linear → untouched. KV16. 14B weights from server hf_cache (28GB, pre-existing)."
+}
