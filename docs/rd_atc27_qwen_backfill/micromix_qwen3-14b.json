@@ -1,0 +1,14 @@
+{
+  "method": "micromix",
+  "model": "qwen3-14b",
+  "status": "unsupported",
+  "kv_bits": 16,
+  "avg_linear_bits": null,
+  "wiki": null, "c4": null, "mmlu_lim25": null, "zeroshot_lim25": null,
+  "cmd": "same as micromix_qwen3-8b (rd_newacc_peer.py --peer micromix, venv_mm tf==4.50.0)",
+  "harness": "MicroMix as-shipped, pinned transformers==4.50.0",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0), container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "note": "UNSUPPORTED — identical version deadlock as micromix_qwen3-8b. MicroMix pins transformers==4.50.0 (its Qwen2 layer wrappers + mixedgemm kernels), but tf 4.50.0 does not recognize the qwen3 architecture (needs tf>=4.51). Upgrading breaks MicroMix's own kernels. No path to Qwen3-14B without re-authoring MicroMix (spec forbids modification). Faithful negative.",
+  "error_verbatim": "ValueError: The checkpoint you are trying to load has model type `qwen3` but Transformers does not recognize this architecture (venv_mm tf 4.50.0)"
+}

@@ -1,0 +1,14 @@
+{
+  "method": "resq",
+  "model": "qwen3-14b",
+  "status": "unsupported",
+  "kv_bits": 4,
+  "avg_linear_bits": 4.51,
+  "wiki": null, "c4": null, "mmlu_lim25": null, "zeroshot_lim25": null,
+  "cmd": "same as resq_qwen3-8b (ptq.py --input_model Qwen3-14B)",
+  "harness": "ResQ W4A4KV4 official (refquant/resq_src/fake_quant/ptq.py)",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0), container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "note": "UNSUPPORTED — identical root cause as resq_qwen3-8b: ResQ ptq.py ships no qwen3 model-dispatch branch (only llama/qwen2/qwen2-vl), needs Qwen3-specific ResQ rotation/basis artifacts that do not exist, and uses a ResQ-patched modeling_llama_2 with no Qwen3/QK-Norm equivalent. Faithful negative.",
+  "error_verbatim": "ptq.py model-type dispatch: 'qwen3' -> else -> Qwen2VLForConditionalGeneration vision=True, architecture mismatch"
+}

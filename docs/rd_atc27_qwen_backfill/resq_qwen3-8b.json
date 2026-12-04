@@ -1,0 +1,14 @@
+{
+  "method": "resq",
+  "model": "qwen3-8b",
+  "status": "unsupported",
+  "kv_bits": 4,
+  "avg_linear_bits": 4.51,
+  "wiki": null, "c4": null, "mmlu_lim25": null, "zeroshot_lim25": null,
+  "cmd": "refquant/run_resq.sh / resq_src/fake_quant/ptq.py --input_model Qwen3-8B --w_bits 4 --a_bits 4 --k_bits 4 --v_bits 4 --high_bits 8 --low_bits 2 (rotate_mode resq full_shared, hf=0.125)",
+  "harness": "ResQ W4A4KV4 official (refquant/resq_src/fake_quant/ptq.py, patched eval_utils.modeling_llama_2)",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0), container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "note": "UNSUPPORTED — ResQ's ptq.py model dispatch (lines 331-349) has branches ONLY for 'llama', 'qwen2', and 'qwen2-vl' in the model path name. A Qwen3 path ('qwen3' substring) matches none and falls through to the else branch which loads it as Qwen2VLForConditionalGeneration with vision=True — i.e. ResQ ships NO qwen3 case and would try to load a Qwen3 dense LM as a Qwen2 vision-language model (cannot work). Additionally ResQ requires its own precomputed rotation R + basis_change artifacts (none exist for Qwen3; the only Qwen3 rotation/basis files on disk are ProMix's own, incompatible format), uses a ResQ-patched modeling_llama_2 with no Qwen3/QK-Norm equivalent, and its venv_resq is broken after container rebuild (python3.10 symlink dead). Multiple independent blockers. Faithful negative, no algorithm modification per spec.",
+  "error_verbatim": "ptq.py model-type dispatch: 'qwen3' matches neither llama/qwen2/qwen2-vl -> else branch -> Qwen2VLForConditionalGeneration (vision=True), architecture mismatch for a dense Qwen3 LM"
+}

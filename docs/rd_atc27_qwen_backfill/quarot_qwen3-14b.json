@@ -1,0 +1,19 @@
+{
+  "method": "quarot",
+  "model": "qwen3-14b",
+  "status": "collapsed",
+  "kv_bits": 4,
+  "avg_linear_bits": 4.005,
+  "wiki": null,
+  "c4": null,
+  "mmlu_lim25": null,
+  "zeroshot_lim25": null,
+  "cmd": "run_quarot.py --model Qwen/Qwen3-14B --out quarot_qwen3-14b.json (venv peers/quarot python3.12, tf 4.48.1, HF_HOME=hf_cache offline)",
+  "harness": "QuaRot W4A4KV4 as-shipped (refquant/run_quarot.py): random Hadamard rotation + GPTQ W4 + A4/KV4",
+  "hardware": "RTX PRO 6000 Blackwell (SM120, CUDA 13.0) GPU0, container luofan-plaquant, server 10.208.130.90",
+  "date": "2026-12-04",
+  "anchor_gate": "crashed during rotation — no PPL produced",
+  "raw_server_path": "/home/luofan/atc27/quarot_14b.log",
+  "note": "COLLAPSED (hard crash) — QuaRot's rotate_mlp_output applies an exact Hadamard to down_proj whose in_features = Qwen3-14B intermediate_size 17408 (= 68x256, NOT a power of 2). QuaRot's get_hadK (hadamard_utils.py:52) only supports 2^k or a few built-in Hadamard sizes and has no had68 factor, so `assert is_pow2(n)` fails: AssertionError in apply_exact_had_to_linear during rotate_model. The as-shipped QuaRot Hadamard machinery cannot handle Qwen3-14B's non-pow2 MLP width. (Qwen3-8B intermediate 12288=12x1024 happens to pass the had check but then collapses numerically to wiki 43888 due to unhandled QK-Norm — see quarot_qwen3-8b.json.) Faithful negative result, no algorithm modification per spec.",
+  "error_verbatim": "File hadamard_utils.py line 126 get_hadK -> line 52 assert (is_pow2(n)) AssertionError; called from rotation_utils.py:173 rotate_mlp_output -> apply_exact_had_to_linear(down_proj, had_dim=-1)"
+}
