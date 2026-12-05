@@ -132,7 +132,7 @@ def build_newrecipe(config, args):
     S = args.ring_size
     ring_r1 = args.substrate == "ring"
     chosen = None
-    if args.alloc == "measured":
+    if args.alloc in ("measured", "global_var", "var_uniform"):
         tok = transformers.AutoTokenizer.from_pretrained(
             config["model"]["name"])
         calib = get_wikitext2(nsamples=args.calib_samples,
@@ -147,9 +147,17 @@ def build_newrecipe(config, args):
         cleanup_memory()
         total_rings = sum(stats[n]["nr"] for n in stats)
         budget = int(round(args.budget_frac * total_rings))
-        chosen = rv.measured_alloc(stats, budget, total_rings)
+        # ATC27 Exp6: same frozen base/stats, vary ONLY the allocator.
+        if args.alloc == "measured":
+            chosen = rv.measured_alloc(stats, budget, total_rings)
+        elif args.alloc == "global_var":
+            chosen = rv.clamp_chosen(
+                rv.global_var_alloc(stats, budget, total_rings), stats)
+        else:  # var_uniform = per-layer fixed-fraction (spec "Uniform")
+            chosen = rv.clamp_chosen(
+                rv.uniform_alloc(stats, args.budget_frac), stats)
         nsel = sum(len(v) for v in chosen.values())
-        print(f"ALLOC total_rings={total_rings} sel={nsel} "
+        print(f"ALLOC[{args.alloc}] total_rings={total_rings} sel={nsel} "
               f"(frac={nsel/total_rings:.4f})", flush=True)
     model = rv.build_eval(config, r1_off=False, chosen=chosen,
                           ring_r1=ring_r1, ring_size=S)
@@ -165,8 +173,11 @@ def main():
     ap.add_argument("--substrate", choices=["dense", "ring"], default="ring")
     ap.add_argument("--ring_size", type=int, default=512)
     ap.add_argument("--alloc", default="measured",
-                    choices=["measured", "uniform", "none"],
-                    help="measured = NEW-recipe allocation; none = bf16")
+                    choices=["measured", "global_var", "var_uniform",
+                             "uniform", "none"],
+                    help="measured = global ΔD (ours); global_var = global "
+                         "ranking by variance; var_uniform = per-layer "
+                         "fixed-fraction (Exp6 ablation); none = bf16")
     ap.add_argument("--collect_tokens", type=int, default=4096)
     ap.add_argument("--calib_samples", type=int, default=16)
     ap.add_argument("--gptq_nsamples", type=int, default=None)

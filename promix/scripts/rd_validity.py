@@ -204,6 +204,38 @@ def measured_alloc(stats, budget_rings, total_rings):
     return chosen
 
 
+def global_var_alloc(stats, budget_rings, total_rings):
+    """ATC27 Exp6: GLOBAL ranking by per-ring activation L2 variance (not
+    measured ΔD). Reuses the identical cross-layer allocate_by_budget ranker
+    (metric-agnostic) with ring_var as the score — isolates "global vs
+    per-layer" from "ΔD vs variance proxy". Variance is already collected in
+    collect_stats (ring_var), so no extra measurement pass."""
+    names = list(stats)
+    scores = [stats[n]["ring_var"] for n in names]
+    target = budget_rings / total_rings
+    masks = allocate_by_budget(scores, target_mean_fp8=target)
+    chosen = {}
+    for n, m in zip(names, masks):
+        chosen[n] = set(torch.nonzero(m).flatten().tolist())
+    return chosen
+
+
+def uniform_alloc(stats, budget_frac, metric="ring_var"):
+    """ATC27 Exp6: PER-LAYER fixed-fraction allocation (ResQ-style). Each
+    Linear independently upgrades its own top round(r*nr) highest-variance
+    rings to MXFP8 — NO cross-layer ranking. Isolates "per-layer uniform"
+    as the control vs the global allocators above."""
+    chosen = {}
+    for n, st in stats.items():
+        k = int(round(budget_frac * st["nr"]))
+        if k <= 0:
+            chosen[n] = set()
+            continue
+        v = torch.as_tensor(st[metric])
+        chosen[n] = set(torch.topk(v, k).indices.tolist())
+    return chosen
+
+
 def clamp_chosen(chosen, stats):
     """rd-densesweep: keep >=1 NVFP4 (low) ring per Linear so K_low is never 0.
     A fully-FP8 Linear crashes the two-level NVFP4 weight quantizer (empty
