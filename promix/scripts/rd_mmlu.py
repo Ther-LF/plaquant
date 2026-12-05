@@ -103,6 +103,7 @@ def extract_mmlu(res):
             wtot += n
     out["micro_avg"] = (wsum / wtot) if wtot else None
     out["n_subtasks"] = len(out["subtasks"])
+    out["n_samples_total"] = int(wtot)  # EXP2 bug-fix: real sample count
     return out
 
 
