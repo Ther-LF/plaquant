@@ -83,6 +83,26 @@ def build_uniform_ring_R1(hidden_dim: int, ring_size: int = 64, dtype=torch.floa
     return torch.block_diag(*([block] * n_rings))
 
 
+def build_uniform_ring_R2(head_dim: int, head_block: int = 32, dtype=torch.float64) -> torch.Tensor:
+    """Build the split-independent block-diagonal Hadamard per-head R2 rotation.
+
+    Replaces legacy split-coupled blkdiag(R2_1, R2_2) so o_proj and KV4 share
+    a fixed orthogonal head rotation independent of per-layer precision splits.
+    """
+    if head_block <= 0:
+        raise ValueError(f"head_block must be positive; got {head_block}")
+    if head_dim % head_block != 0:
+        raise ValueError(
+            f"head_dim ({head_dim}) must be divisible by head_block ({head_block})"
+        )
+    if not _is_pow2(head_block):
+        raise ValueError(
+            f"head_block must be a power of two for a Sylvester Hadamard; got {head_block}"
+        )
+    block = sylvester_hadamard(head_block, dtype=dtype)
+    return torch.block_diag(*([block] * (head_dim // head_block)))
+
+
 def compose_rotation(U: torch.Tensor, R1: torch.Tensor) -> torch.Tensor:
     """Compose the dense PCA basis U with the ring rotation R1: ``T = U @ R1``.
 

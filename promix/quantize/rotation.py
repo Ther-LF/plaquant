@@ -7,7 +7,11 @@ Handles the full_shared rotation granularity:
 """
 
 import torch
-from tqdm import tqdm
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - optional progress bar on minimal CPU test envs
+    def tqdm(it, **_kw):
+        return it
 
 from promix.utils import cleanup_memory, config_head_dim
 from promix.quantize.hadamard import matmul_hadU_cuda, get_hadK
@@ -121,10 +125,11 @@ def rotate_ov_proj(layer, num_heads, head_dim, U_value, per_head=True):
 
 def _apply_had_to_linear(module, had_dim, output, R2, per_head):
     """Apply rotation R2 to a linear layer along head_dim blocks."""
-    W_ = module.weight.data.float().cuda()
     dtype = module.weight.data.dtype
     dev = module.weight.data.device
-    hadK = R2.to(torch.float64)
+    compute_dev = torch.device("cuda") if torch.cuda.is_available() else dev
+    W_ = module.weight.data.float().to(compute_dev)
+    hadK = R2.to(device=compute_dev, dtype=torch.float64)
 
     if output:
         W_ = W_.t()
@@ -232,7 +237,8 @@ def _rearrange_o_proj(layer, high_bits_length, low_bits_length, head_dim):
 
 
 def fuse_basis_to_model(model, basis_path, rotation_path, high_fraction, low_fraction=0.0,
-                         identity_main_rotation=False, ring_r1=False, ring_size=64):
+                         identity_main_rotation=False, ring_r1=False, ring_size=64,
+                         ring_r2=False, head_block=32):
     """Fuse PCA basis + rotation into model weights (full_shared mode).
 
     After this call:
@@ -240,9 +246,13 @@ def fuse_basis_to_model(model, basis_path, rotation_path, high_fraction, low_fra
     - All linear weights absorb the rotation
     - Residual stream stays in rotated coordinates throughout
 
-    ``ring_r1`` (opt-in, spec §3): when True the residual-stream rotation is
-    ``U @ uniform-64-ring-R1`` instead of the dense ``U @ R1`` (or ``U`` when
+    ``ring_r1`` (opt-in, spec §3): when True the main rotation is
+    ``U @ uniform-ring-R1`` instead of the dense ``U @ R1`` (or ``U`` when
     ``identity_main_rotation``). Default False = byte-identical shipped path.
+    ``ring_r2`` (opt-in, unified 7-proj): when True the per-head attention
+    rotation uses split-independent block-diagonal Hadamard R2 of width
+    ``head_block`` and forces per-head o_proj rotation (ignoring legacy
+    ``o_proj_global``). Default False = byte-identical shipped path.
     """
     config = model.config
     num_heads = config.num_attention_heads
@@ -268,7 +278,12 @@ def fuse_basis_to_model(model, basis_path, rotation_path, high_fraction, low_fra
     layers = model.model.layers
     trained_format = "R2_1" not in R_dict  # trained format uses per-layer keys
 
-    if not trained_format:
+    if ring_r2:
+        from .ring_rotation import build_uniform_ring_R2
+        R2 = build_uniform_ring_R2(head_dim, head_block=head_block).to(
+            device=U_attn.device, dtype=torch.float64
+        )
+    elif not trained_format:
         R2_1 = R_dict["R2_1"].cuda().to(torch.float64)
         R2_2 = R_dict["R2_2"].cuda().to(torch.float64)
         R2 = torch.block_diag(R2_1, R2_2)
@@ -277,9 +292,9 @@ def fuse_basis_to_model(model, basis_path, rotation_path, high_fraction, low_fra
             R2 = torch.block_diag(R2_0.cuda().to(torch.float64), R2)
 
     # Detect whether the basis bundle was built with `o_proj_pca: full_global`
-    # mode. Presence of this key on at least one layer opts the rotation
-    # pipeline into the global-hidden-dim path for o_proj.
-    use_oproj_global = any(
+    # mode. Under ring_r2=True we always use per-head U_value @ R2 so offline
+    # cancellation across attention holds with zero online o_proj rotation.
+    use_oproj_global = (not ring_r2) and any(
         f"layer.{i}.self_attn.o_proj_global" in U_cpk for i in range(len(layers))
     )
     if use_oproj_global:
@@ -295,7 +310,7 @@ def fuse_basis_to_model(model, basis_path, rotation_path, high_fraction, low_fra
         # Per-layer value rotation
         U_value = U_cpk[f"layer.{idx}.self_attn.value"].cuda()
 
-        if trained_format:
+        if (not ring_r2) and trained_format:
             R2_1 = R_dict[f"model.layers.{idx}.self_attn.R2_1"].cuda().to(torch.float64)
             R2_2 = R_dict[f"model.layers.{idx}.self_attn.R2_2"].cuda().to(torch.float64)
             R2 = torch.block_diag(R2_1, R2_2)

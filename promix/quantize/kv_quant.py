@@ -330,7 +330,8 @@ def add_qk_rotation_wrapper(module, function_name, **kwargs):
     setattr(module, f"{function_name}_qk_rotation_wrapper", wrapper)
 
 
-def setup_k_quant(model, config, basis_path, rotation_path):
+def setup_k_quant(model, config, basis_path, rotation_path,
+                  ring_r2=False, head_block=32):
     """Setup K cache quantization with per-layer rotation + mixed-precision.
 
     Args:
@@ -338,6 +339,8 @@ def setup_k_quant(model, config, basis_path, rotation_path):
         config: YAML config dict
         basis_path: Path to U file
         rotation_path: Path to R file
+        ring_r2: If True, use split-independent block-diagonal Hadamard R2
+            of width ``head_block`` matching ``fuse_basis_to_model``.
     """
     qcfg = config['quantize']
     k_bits = qcfg.get('k_bits', 16)
@@ -379,7 +382,10 @@ def setup_k_quant(model, config, basis_path, rotation_path):
     R_dict = torch.load(rotation_path, weights_only=False)
 
     # Build R2 for key rotation
-    if "R2_1" in R_dict:
+    if ring_r2:
+        from .ring_rotation import build_uniform_ring_R2
+        R2 = build_uniform_ring_R2(head_dim, head_block=head_block).cuda().to(torch.float64)
+    elif "R2_1" in R_dict:
         R2_1 = R_dict["R2_1"].cuda().to(torch.float64)
         R2_2 = R_dict["R2_2"].cuda().to(torch.float64)
         R2 = torch.block_diag(R2_1, R2_2)
@@ -399,7 +405,7 @@ def setup_k_quant(model, config, basis_path, rotation_path):
         k_rotation = U_cpk[f"layer.{idx}.self_attn.key_pos"].cuda()
 
         # Handle per-layer R2 (trained format)
-        if "R2_1" not in R_dict:
+        if (not ring_r2) and ("R2_1" not in R_dict):
             r2_key = f"model.layers.{idx}.self_attn.R2_1"
             if r2_key in R_dict:
                 R2_1 = R_dict[r2_key].cuda().to(torch.float64)

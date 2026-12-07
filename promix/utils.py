@@ -4,7 +4,10 @@ import gc
 import logging
 
 import torch
-from fast_hadamard_transform import hadamard_transform
+try:
+    from fast_hadamard_transform import hadamard_transform
+except ImportError:  # pragma: no cover - CUDA-only package absent on CPU test hosts
+    hadamard_transform = None
 
 DEV = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
