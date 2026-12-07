@@ -63,12 +63,12 @@ def rederive_frozen_scales_shared_g(eff_nv, eff_mx, g_shared):
     global_scale=g_shared)` reproduces the micro bytes bit-exactly.
     """
     out_nv = out_mx = None
-    if eff_nv is not None:
+    if eff_nv is not None and eff_nv.numel() > 0:
         e4 = _e4m3_grid(eff_nv.device)
         micro = qu._round_to_nearest_value(eff_nv.to(torch.float32) / g_shared, e4)
         micro = torch.clamp(micro, min=float(e4[e4 > 0].min()))
         out_nv = micro * g_shared
-    if eff_mx is not None:
+    if eff_mx is not None and eff_mx.numel() > 0:
         micro = _e8m0_ceil_tol(eff_mx.to(torch.float32) / g_shared)
         out_mx = micro * g_shared
     return out_nv, out_mx

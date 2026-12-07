@@ -236,6 +236,8 @@ def main():
                     help="lm-eval per-task doc limit (smoke only)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.unified_7proj:
+        args.substrate = "ring"
     validate_unified_alloc(args.unified_7proj, args.alloc)
 
     config = ptqmod.load_config(os.path.join(REPO, args.config))

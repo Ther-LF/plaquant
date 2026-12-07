@@ -106,6 +106,10 @@ class FakeMixedLinear(nn.Module):
         x2d = x.reshape(-1, in_shape[-1]).float()
         if FakeMixedLinear.ACT_EXACT:
             xq = x2d                                  # W4A16: exact activation
+        elif self.K_low == 0:
+            xq = fake_quantize_mxfp8(x2d)
+        elif self.K_low == self.K:
+            xq = fake_quantize_nvfp4(x2d)
         else:
             xq_lo = fake_quantize_nvfp4(x2d[:, :self.K_low])
             xq_hi = fake_quantize_mxfp8(x2d[:, self.K_low:])

@@ -70,11 +70,15 @@ def resolve_paths(config):
     name = config["model"]["name"]
     lname = name.lower()
     if "qwen" in lname:
-        # Qwen (rd-qwen cross-family track): no local-dir remap, artifacts are
-        # keyed by the HF basename. MUST be checked before the Llama size
-        # branches — "qwen3-8b" contains "8b" and would otherwise be remapped
-        # onto the llama-3-8b artifacts.
-        short, local = os.path.basename(name), None
+        # Qwen (rd-qwen cross-family track): artifacts are keyed by the HF
+        # basename. Prefer local model dirs if present on disk. MUST be checked
+        # before the Llama size branches — "qwen3-8b" contains "8b".
+        short = os.path.basename(name.rstrip("/"))
+        local = None
+        for cand in (f"/home/luofan/models/{short}", f"/home/luofan/latches/models/{short}"):
+            if os.path.isdir(cand):
+                local = cand
+                break
     elif "13b" in lname:
         # NB: must be checked BEFORE "3b" ("13b" contains it as a substring).
         short, local = "Llama-2-13b-hf", "/home/luofan/models/Llama-2-13b-hf"

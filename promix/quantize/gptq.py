@@ -379,12 +379,12 @@ def gptq_fwrd(model, dataloader, dev, config):
                 gptq[name].quantizer = WeightQuantizer()
                 gptq[name].quantizer.configure(layer_w_bits, perchannel=True, sym=w_sym, mse=w_clip)
 
-                if mixed_precision and high_bits_length > 0:
+                if gptq[name].mixed_precision and gptq[name].high_bits_length > 0:
                     gptq[name].high_quantizer = WeightQuantizer()
                     gptq[name].high_quantizer.configure(
                         qcfg['high_bits'], perchannel=True, sym=w_sym, mse=w_clip
                     )
-                if mixed_precision and low_bits_length > 0:
+                if gptq[name].mixed_precision and gptq[name].low_bits_length > 0:
                     gptq[name].low_quantizer = WeightQuantizer()
                     gptq[name].low_quantizer.configure(
                         qcfg['low_bits'], perchannel=True, sym=False, mse=w_clip
@@ -417,9 +417,9 @@ def gptq_fwrd(model, dataloader, dev, config):
                 quantizers[f"model.layers.{i}.{name}"] = gptq[name].quantizer.cpu()
                 if gptq[name].Q_int is not None:
                     int_weights[f"model.layers.{i}.{name}"] = gptq[name].Q_int.cpu()
-                if mixed_precision and high_bits_length > 0:
+                if gptq[name].mixed_precision and gptq[name].high_bits_length > 0:
                     quantizers[f"model.layers.{i}.{name},high_quantizer"] = gptq[name].high_quantizer.cpu()
-                if mixed_precision and low_bits_length > 0:
+                if gptq[name].mixed_precision and gptq[name].low_bits_length > 0:
                     quantizers[f"model.layers.{i}.{name},low_quantizer"] = gptq[name].low_quantizer.cpu()
                 gptq[name].free()
 

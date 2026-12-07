@@ -298,7 +298,8 @@ class ActQuantizer(nn.Module):
                     f"low_bits={self.low_bits!r}"
                 )
 
-            parts.append(_apply_fp_format(x_m, main_fmt))
+            if x_m.shape[-1] > 0:
+                parts.append(_apply_fp_format(x_m, main_fmt))
 
             if x_h is not None and high_fmt is not None:
                 parts.append(_apply_fp_format(x_h, high_fmt))

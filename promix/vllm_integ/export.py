@@ -70,16 +70,23 @@ def member_scales(name, wrapper, K_low, K_high, quantizers):
     for the Linear at `name`, matching exactly what pack_all_targets would use."""
     W = wrapper.module.weight.data
     nv_s, mx_s, g = fn._frozen_scales_for(name, quantizers)
-    if nv_s is not None:
+    if nv_s is not None or mx_s is not None:
         g = None if g is None else float(g)
-        return (nv_s.to(torch.float32), None if mx_s is None else mx_s.to(torch.float32), g)
+        nv_out = (None if (K_low == 0 or nv_s is None or nv_s.numel() == 0)
+                  else nv_s.to(torch.float32))
+        mx_out = (None if (K_high == 0 or mx_s is None or mx_s.numel() == 0)
+                  else mx_s.to(torch.float32))
+        return (nv_out, mx_out, g)
     # RTN path (no GPTQ): replicate pack_weight_mixed's two-level auto branch.
     if not getattr(qu, "WEIGHT_TWO_LEVEL", False):
         return (None, None, None)
     Wf = W.to(torch.float32)
     N = Wf.shape[0]
-    xb_lo = Wf[:, :K_low].reshape(N, K_low // 16, 16)
-    eff_nv, g_auto = qu._weight_two_level_nvfp4_eff(xb_lo, xb_lo.abs().amax(-1))
+    if K_low > 0:
+        xb_lo = Wf[:, :K_low].reshape(N, K_low // 16, 16)
+        eff_nv, g_auto = qu._weight_two_level_nvfp4_eff(xb_lo, xb_lo.abs().amax(-1))
+    else:
+        eff_nv, g_auto = None, 1.0
     eff_mx = None
     if K_high > 0:
         xb_hi = Wf[:, K_low:].reshape(N, K_high // 32, 32)
@@ -383,6 +390,8 @@ def main():
     # 0.125 substrate (the rotation is a fixed substrate, not budget-keyed).
     ap.add_argument("--high_fraction", type=float, default=None)
     args = ap.parse_args()
+    if args.unified_7proj:
+        args.substrate = "ring"
 
     config = load_config(args.config)
     config["_path"] = args.config

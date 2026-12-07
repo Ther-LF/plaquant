@@ -240,6 +240,8 @@ def main():
                     help="also run the bf16 bridge (protocol gate)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.unified_7proj:
+        args.substrate = "ring"
     if args.unified_7proj and args.alloc == "uniform":
         raise ValueError(
             "--unified_7proj cannot be combined with --alloc uniform; "

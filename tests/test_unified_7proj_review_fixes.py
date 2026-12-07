@@ -174,3 +174,66 @@ def test_rd_mmlu_rejects_unified_7proj_with_uniform_alloc():
     validate_unified_alloc(unified_7proj=True, alloc="global_var")
     validate_unified_alloc(unified_7proj=True, alloc="var_uniform")
     validate_unified_alloc(unified_7proj=False, alloc="uniform")
+
+
+def test_act_quantizer_and_fake_mixed_linear_klow_zero_and_khigh_zero():
+    """Holistic Audit #1: ActQuantizer & FakeMixedLinear must handle K_low==0 (r=1.0) and K_high==0 (r=0.0)."""
+    from promix.quantize.quant_utils import (
+        ActQuantizer,
+        fake_quantize_mxfp8,
+        fake_quantize_nvfp4,
+    )
+    from promix.quantize.full_network import FakeMixedLinear
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 16, 512, dtype=torch.float16) * 0.5
+    W = torch.randn(64, 512, dtype=torch.float32) * 0.05
+
+    # Pure MXFP8 (K_low == 0, high_bits_length == K)
+    q_all_hi = ActQuantizer()
+    q_all_hi.configure(bits="nvfp4", high_bits="mxfp8", high_bits_length=512, low_bits_length=0)
+    y_hi = q_all_hi(x)
+    assert torch.equal(y_hi, fake_quantize_mxfp8(x))
+
+    # Pure NVFP4 (K_high == 0, high_bits_length == 0)
+    q_all_lo = ActQuantizer()
+    q_all_lo.configure(bits="nvfp4", high_bits="mxfp8", high_bits_length=0, low_bits_length=0)
+    y_lo = q_all_lo(x)
+    assert torch.equal(y_lo, fake_quantize_nvfp4(x))
+
+    # FakeMixedLinear at both endpoints
+    fml_hi = FakeMixedLinear(W, K_low=0)
+    fml_lo = FakeMixedLinear(W, K_low=512)
+    assert torch.isfinite(fml_hi(x)).all()
+    assert torch.isfinite(fml_lo(x)).all()
+
+
+def test_gptq_and_shared_g_handle_klow_zero_and_khigh_zero():
+    """Holistic Audit #2: GPTQ.fasterquant & shared_g must work cleanly at K_low==0 and K_high==0."""
+    from promix.quantize.gptq import GPTQ
+    from promix.quantize.kv_quant import WeightQuantizer
+    from promix.vllm_integ.shared_g import rederive_frozen_scales_shared_g
+
+    torch.manual_seed(1)
+    N, K = 32, 64
+    x = torch.randn(8, 16, K)
+    for k_high in (0, K):
+        lin = torch.nn.Linear(K, N, bias=False)
+        g = GPTQ(lin, mixed_precision=True, high_bits_length=k_high, low_bits_length=0)
+        g.quantizer = WeightQuantizer()
+        g.quantizer.configure("nvfp4", perchannel=True, sym=True, mse=True)
+        if k_high > 0:
+            g.high_quantizer = WeightQuantizer()
+            g.high_quantizer.configure("mxfp8", perchannel=True, sym=True, mse=True)
+        g.add_batch(x, lin(x))
+        g.fasterquant(percdamp=0.01)
+        assert torch.isfinite(lin.weight.data).all()
+
+    # shared_g with empty (N, 0) eff_nv (K_low == 0)
+    eff_mx = torch.full((N, K // 32), 0.125, dtype=torch.float32)
+    nv2, mx2 = rederive_frozen_scales_shared_g(
+        torch.empty((N, 0), dtype=torch.float32), eff_mx, g_shared=1.0
+    )
+    assert nv2 is None
+    assert mx2 is not None and mx2.shape == eff_mx.shape
+
