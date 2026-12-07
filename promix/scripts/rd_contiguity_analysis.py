@@ -225,6 +225,9 @@ def main():
                     help="comma list of r budgets; default full 7-point grid")
     ap.add_argument("--out_dir",
                     default="/home/luofan/plaquant/docs/rd_atc27_contiguity/data")
+    ap.add_argument("--model_override", default=None,
+                    help="local model dir (keeps basename-keyed artifacts; used "
+                         "for Qwen whose HF weights are not cached)")
     args = ap.parse_args()
 
     b = args.ring_size
@@ -232,6 +235,8 @@ def main():
               else list(R_LIST_FULL))
 
     config = ptqmod.load_config(os.path.join(REPO, args.config))
+    if args.model_override:
+        config["model"]["name"] = args.model_override
     config = rd_ron.resolve_paths(config)
     for p in (config["paths"]["basis"], config["paths"]["rotation"]):
         assert os.path.exists(p), f"missing artifact: {p}"
