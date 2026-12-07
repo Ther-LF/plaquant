@@ -232,6 +232,9 @@ def main():
                          "model's wikitext PPL is off by >0.005")
     ap.add_argument("--batch_size", type=int, default=None,
                     help="lm-eval batch size (default: config eval.batch_size)")
+    ap.add_argument("--real_kernel", action="store_true",
+                    help="wire SM120 real packed MixedQuantLinear kernels before eval "
+                         "(bit-faithful to fake-quant within ~0.001 PPL, ~100x faster MMLU)")
     ap.add_argument("--limit", type=int, default=None,
                     help="lm-eval per-task doc limit (smoke only)")
     ap.add_argument("--out", required=True)
@@ -263,7 +266,8 @@ def main():
                 act_mse_steps=qu.ACT_MSE_STEPS,
                 act_mse_steps_up=qu.ACT_MSE_STEPS_UP,
                 weight_mse_steps=qu._MSE_STEPS,
-                lm_eval_batch_size=bs, limit=args.limit,
+                lm_eval_batch_size=bs, real_kernel=args.real_kernel,
+                limit=args.limit,
                 zs_tasks=rm.ZS_TASKS)
     results = {"meta": meta}
     print(f"START rd_mmlu {json.dumps(meta)}", flush=True)
@@ -286,6 +290,15 @@ def main():
         results["avg_fp8_param"] = fp8_st["avg_fp8_param"]
         results["avg_linear_bits"] = fp8_st["avg_linear_bits"]
         print(f"[{args.point}] built ({time.time()-t0:.0f}s)", flush=True)
+        if args.real_kernel:
+            t_rk = time.time()
+            from promix.eval.full_network_realkernel import load_kernels
+            from promix.quantize import full_network as fn
+            nv, mx, cd, qpf = load_kernels()
+            packed = fn.pack_all_targets(model, nv, mx, cd, verbose=False)
+            fn.wire_real_kernel(model, packed, nv, mx, cd, qpf=qpf)
+            cleanup_memory()
+            print(f"[{args.point}] real_kernel wired ({time.time()-t_rk:.1f}s)", flush=True)
     save()
 
     if not args.skip_wiki:

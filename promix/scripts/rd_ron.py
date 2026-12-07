@@ -76,7 +76,11 @@ def resolve_paths(config):
         short = os.path.basename(name.rstrip("/"))
         local = None
         for cand in (f"/home/luofan/models/{short}", f"/home/luofan/latches/models/{short}"):
-            if os.path.isdir(cand):
+            has_weights = (
+                os.path.exists(os.path.join(cand, "model.safetensors"))
+                or os.path.exists(os.path.join(cand, "model.safetensors.index.json"))
+            )
+            if os.path.isdir(cand) and has_weights and os.path.exists(os.path.join(cand, "tokenizer.json")):
                 local = cand
                 break
     elif "13b" in lname:
