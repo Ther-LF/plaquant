@@ -270,15 +270,7 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
     assert W.dim() == 2, f"W must be 2D (N,K), got {tuple(W.shape)}"
     N, K = W.shape
     assert K_low + K_high == K, f"K_low+K_high={K_low + K_high} != K={K}"
-    # K_low==0 (pure-MXFP8) has NO supported real-kernel path in this fused module
-    # (the forked glue exposes a single-phase NVFP4 kernel, not a single-phase
-    # MXFP8 one). Refuse with a clear error rather than silently clamping to a
-    # 1/8 split the evaluated model never had.
-    if K_low == 0:
-        raise ValueError(
-            f"pack_weight_mixed: K_low==0 (pure-MXFP8, K_high={K_high}, K={K}) is not "
-            "supported by the fused NVFP4+MXFP8 kernel — no single-phase MXFP8 path "
-            "exists. Route this Linear to a pure-MXFP8 GEMM or allocate >=1 NVFP4 ring.")
+    assert K_low > 0 or K_high > 0, f"pack_weight_mixed: both K_low and K_high are 0 (K={K})"
     dev = W.device
     Wf = W.to(torch.float32).contiguous()
 
@@ -297,27 +289,33 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
             xb_hi = W_hi.reshape(N, K_high // 32, 32)
             frozen_mxfp8_scale = qu._weight_two_level_mxfp8_eff(
                 xb_hi, xb_hi.abs().amax(-1), g_auto)
+    if K_low == 0 and global_scale is None:
+        global_scale = 1.0
     g = 1.0 if global_scale is None else float(global_scale)
 
     # --- NVFP4 low/main segment (frozen GPTQ scale when available, else RTN) ---
-    codes_lo, SFB_lo, deq_lo = quantize_nvfp4_spec(W_lo, frozen_scale=frozen_nvfp4_scale,
-                                                   global_scale=global_scale)
-    # KDA-GB10 r3: 128-alignment pad of the PHYSICAL NVFP4 GEMM buffers (see
-    # PackedWeight.K_low_pad). Zero codes + zero SF pad blocks -> exact 0.0
-    # contribution; activation side mirrors this via quant_pack_float_fp4's
-    # K_valid (zero pad blocks). Decode/W4A16 buffers below stay logical.
-    K_low_pad = K_low
-    if K_low % 128 == 64 and klow_pad_enabled():
-        K_low_pad = K_low + 64
-    if K_low_pad != K_low:
-        codes_pack = torch.cat(
-            [codes_lo, torch.zeros(N, K_low_pad - K_low, dtype=torch.uint8, device=dev)], 1)
-        SFB_pack = torch.cat(
-            [SFB_lo, torch.zeros(N, (K_low_pad - K_low) // 16, dtype=torch.uint8, device=dev)], 1)
+    if K_low > 0:
+        codes_lo, SFB_lo, deq_lo = quantize_nvfp4_spec(W_lo, frozen_scale=frozen_nvfp4_scale,
+                                                       global_scale=global_scale)
+        K_low_pad = K_low
+        if K_low % 128 == 64 and klow_pad_enabled():
+            K_low_pad = K_low + 64
+        if K_low_pad != K_low:
+            codes_pack = torch.cat(
+                [codes_lo, torch.zeros(N, K_low_pad - K_low, dtype=torch.uint8, device=dev)], 1)
+            SFB_pack = torch.cat(
+                [SFB_lo, torch.zeros(N, (K_low_pad - K_low) // 16, dtype=torch.uint8, device=dev)], 1)
+        else:
+            codes_pack, SFB_pack = codes_lo, SFB_lo
+        W_lo_packed = nv.pack_fp4(codes_pack)
+        physSFB_lo = cd.prepack_sf_fp4_b(SFB_pack.contiguous(), N, K_low_pad)
     else:
-        codes_pack, SFB_pack = codes_lo, SFB_lo
-    W_lo_packed = nv.pack_fp4(codes_pack)
-    physSFB_lo = cd.prepack_sf_fp4_b(SFB_pack.contiguous(), N, K_low_pad)
+        K_low_pad = 0
+        codes_lo = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+        SFB_lo = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+        deq_lo = torch.empty((N, 0), dtype=torch.float32, device=dev)
+        W_lo_packed = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+        physSFB_lo = torch.empty((0,), dtype=torch.uint8, device=dev)
 
     # --- MXFP8 high segment (frozen GPTQ scale when available, else RTN) ---
     # K_high==0 (pure-NVFP4 Linear, e.g. rate-distortion low-budget): there is NO
@@ -362,16 +360,20 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
     # FP32 per-32 power-of-2 scale. dequant is bit-identical to W_deq above. The
     # decode GEMV streams raw FP32 scales, so the two-level global g is folded
     # directly into the stored FP32 effective scale (no epilogue needed there).
-    N_, _ = codes_lo.shape
-    cl = codes_lo.view(N_, K_low // 2, 2)
-    W_lo_dec = (cl[:, :, 0] | (cl[:, :, 1] << 4)).to(torch.uint8).contiguous()
-    S_lo_dec = (SFB_lo.view(torch.float8_e4m3fn).float() * g).contiguous()
+    if K_low > 0:
+        N_, _ = codes_lo.shape
+        cl = codes_lo.view(N_, K_low // 2, 2)
+        W_lo_dec = (cl[:, :, 0] | (cl[:, :, 1] << 4)).to(torch.uint8).contiguous()
+        S_lo_dec = (SFB_lo.view(torch.float8_e4m3fn).float() * g).contiguous()
+    else:
+        W_lo_dec = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+        S_lo_dec = torch.empty((N, 0), dtype=torch.float32, device=dev)
 
     # ATC27 Exp7 Part B: stash NATURAL per-block weight scales only when the
     # naive-two-launch baseline is enabled (zero production footprint otherwise).
     import os as _os
     _nb = _os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") == "1"
-    W_lo_scale_nat = SFB_lo.contiguous() if _nb else None
+    W_lo_scale_nat = (SFB_lo.contiguous() if (_nb and K_low > 0) else None)
     W_hi_scale_nat = (SFB_hi.contiguous() if (_nb and K_high > 0) else None)
 
     return PackedWeight(

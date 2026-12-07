@@ -147,11 +147,13 @@ def pack_all_targets_shared_g(model, nv, mx, cd, verbose=True):
                                global_scale=g)
         # linear-layout SFs for export + self-check vs the pack (guards drift)
         Wf = W.to(torch.float32)
-        codes_lo, sf_lo, _ = quantize_nvfp4_spec(
-            Wf[:, :K_low].contiguous(), frozen_scale=eff_nv, global_scale=g)
-        assert torch.equal(nv.pack_fp4(codes_lo), pk.W_lo_packed), nm
-        assert torch.equal(cd.prepack_sf_fp4_b(sf_lo.contiguous(), pk.N, K_low),
-                           pk.physSFB_lo), nm
+        sf_lo = None
+        if K_low > 0:
+            codes_lo, sf_lo, _ = quantize_nvfp4_spec(
+                Wf[:, :K_low].contiguous(), frozen_scale=eff_nv, global_scale=g)
+            assert torch.equal(nv.pack_fp4(codes_lo), pk.W_lo_packed), nm
+            assert torch.equal(cd.prepack_sf_fp4_b(sf_lo.contiguous(), pk.N, K_low),
+                               pk.physSFB_lo), nm
         sf_hi = None
         if K_high > 0:
             bytes_hi, sf_hi, _ = quantize_mxfp8_spec(
@@ -196,8 +198,9 @@ def export_checkpoint(model, packed, meta, linear_sf, out_dir, config,
     for name, short, wrapper in fn.iter_target_wrappers(model):
         pk = packed[name]
         sf_lo, sf_hi = linear_sf[name]
-        state[name + ".weight_lo_packed"] = pk.W_lo_packed.cpu()
-        state[name + ".weight_lo_scale"] = sf_lo.cpu()
+        if pk.K_low > 0:
+            state[name + ".weight_lo_packed"] = pk.W_lo_packed.cpu()
+            state[name + ".weight_lo_scale"] = sf_lo.cpu()
         if pk.K_high > 0:
             state[name + ".weight_hi_bytes"] = pk.W_hi_bytes.cpu()
             state[name + ".weight_hi_scale"] = sf_hi.cpu()

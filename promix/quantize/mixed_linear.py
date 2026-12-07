@@ -374,6 +374,9 @@ class MixedQuantLinear(nn.Module):
         # single-phase NVFP4 GEMM (cd.single_nvfp4_gemm_prepacked), which reuses the
         # SAME tuned NVFP4 Phase-1 collective with Phase-2 skipped at compile time.
         self.is_pure_nvfp4 = (self.K_high == 0)
+        self.is_pure_mxfp8 = (self.K_low == 0)
+        if self.is_pure_nvfp4 and self.is_pure_mxfp8:
+            raise ValueError(f"MixedQuantLinear: K_low and K_high both 0 (K={self.K}, N={self.N})")
         # KDA-GB10 r3: physical NVFP4 GEMM width (== K_low, or K_low+64 when the
         # 128-alignment zero-pad is active in the packed weight). The GEMM and the
         # qpf activation pack use K_low_pad; logical slicing/decode use K_low.
@@ -383,13 +386,6 @@ class MixedQuantLinear(nn.Module):
         # K_high%128==0 constraint holds). GEMM entries + the qpf fp8 activation
         # pack use K_high_pad; logical slicing/decode/marlin use K_high.
         self.K_high_pad = int(getattr(packed, "K_high_pad", 0) or self.K_high)
-        # K_low==0 (pure-MXFP8) has no single-phase MXFP8 real-kernel path -> refuse
-        # clearly rather than silently serving a different split.
-        if self.K_low == 0:
-            raise ValueError(
-                f"MixedQuantLinear: K_low==0 (pure-MXFP8, K_high={self.K_high}, "
-                f"K={self.K}, N={self.N}) is unsupported — no single-phase MXFP8 "
-                "kernel. Route to a pure-MXFP8 GEMM or allocate >=1 NVFP4 ring.")
         self.out_dtype = out_dtype
         # Round-6 two-level weight global (per-tensor FP32, pow2-or-arbitrary):
         # carried on the fused-GEMM epilogue alpha so D = g*(A@B). 1.0 = single-level.
@@ -575,6 +571,21 @@ class MixedQuantLinear(nn.Module):
                 SFA_lo = torch.cat([SFA_lo, torch.zeros(M, pad // 16, dtype=SFA_lo.dtype, device=SFA_lo.device)], 1)
             a_lo = self._cd.quant_pack_fp4(codes_lo, SFA_lo, M, self.N, self.K_low_pad, True)
             return a_lo[0], a_lo[1], None, None
+        if self.is_pure_mxfp8:
+            x2d = x2d.contiguous()
+            if self._qpf is not None:
+                a_hi = self._qpf.quant_pack_float_fp8(x2d, M, self.N, self.K_high_pad,
+                                                      row_stride=self.K, col_off=0,
+                                                      K_valid=self.K_high)
+                return None, None, a_hi[0], a_hi[1]
+            x_hi = x2d[:, :self.K_high].contiguous()
+            bytes_hi, SFA_hi, _ = quantize_mxfp8_spec(x_hi.float())
+            if self.K_high_pad != self.K_high:
+                padh = self.K_high_pad - self.K_high
+                bytes_hi = torch.cat([bytes_hi, torch.zeros(M, padh, dtype=bytes_hi.dtype, device=bytes_hi.device)], 1)
+                SFA_hi = torch.cat([SFA_hi, torch.zeros(M, padh // 32, dtype=SFA_hi.dtype, device=SFA_hi.device)], 1)
+            a_hi = self._cd.quant_pack_fp8(bytes_hi, SFA_hi, M, self.N, self.K_high_pad, True)
+            return None, None, a_hi[0], a_hi[1]
         if (self._qpfm is not None and self.K_low_pad == self.K_low
                 and self.K_high_pad == self.K_high):
             # LEVER 1 (pack fusion): one fused launch for BOTH the NVFP4 (low) and
@@ -707,6 +718,14 @@ class MixedQuantLinear(nn.Module):
             if self.bias is not None:
                 D = D + self.bias.to(D.dtype)
             return D
+        if self.is_pure_mxfp8:
+            D = self._cd.single_mxfp8_gemm_prepacked(
+                A_hi, pSFA_hi, self.W_hi_bytes, self.physSFB_hi,
+                M, self.N, self.K_high_pad, self.g_w)
+            D = D.to(self.out_dtype)
+            if self.bias is not None:
+                D = D + self.bias.to(D.dtype)
+            return D
         if self._fk_cfg(M):
             # KDA-GB10 round 10: ForgeKernel-evolved kernel — whole-tile smem
             # staging + one bulk TMA store group left in flight across tile
@@ -770,25 +789,21 @@ class MixedQuantLinear(nn.Module):
         return D
 
     def _build_naive_operands(self, packed):
-        """ATC27 Exp7 Part B: prebuild the torch._scaled_mm_v2 SWIZZLE_32_4_4
-        weight scale operands ONCE (load time) from the stashed NATURAL weight
-        scales. Data operands (float4_e2m1fn_x2 / float8_e4m3fn views of the
-        already-packed weight bytes) are rebuilt per-forward (metadata-only, no
-        copy). Env-off layers never call this => zero footprint."""
         from promix.quantize.torch_native_fp4 import to_blocked
-        sl = getattr(packed, "W_lo_scale_nat", None)
-        assert sl is not None, (
-            "naive two-launch: missing natural NVFP4 weight scale "
-            "(PROMIX_NAIVE_TWO_LAUNCH must be set before packing/load)")
-        # swizzled E4M3 NVFP4 weight scale (same VALUES the fused kernel uses).
-        self.register_buffer("_nb_sB_lo",
-                             to_blocked(sl.view(torch.float8_e4m3fn)).contiguous())
+        if self.is_pure_mxfp8:
+            self._nb_sB_lo = None
+        else:
+            sl = getattr(packed, "W_lo_scale_nat", None)
+            assert sl is not None, (
+                "naive two-launch: missing natural NVFP4 weight scale "
+                "(PROMIX_NAIVE_TWO_LAUNCH must be set before packing/load)")
+            self.register_buffer("_nb_sB_lo",
+                                 to_blocked(sl.view(torch.float8_e4m3fn)).contiguous())
         if self.is_pure_nvfp4:
             self._nb_sB_hi = None
         else:
             sh = getattr(packed, "W_hi_scale_nat", None)
             assert sh is not None, "naive two-launch: missing natural MXFP8 weight scale"
-            # swizzled E8M0 MXFP8 weight scale (byte exp+127 == float8_e8m0fnu).
             self.register_buffer("_nb_sB_hi",
                                  to_blocked(sh.view(torch.float8_e8m0fnu)).contiguous())
 
@@ -825,25 +840,25 @@ class MixedQuantLinear(nn.Module):
         from promix.quantize.weight_pack import quantize_mxfp8_spec
         xf = x2d.float()
 
-        # --- low slice: NVFP4 (BlockWise1x16), act-MSE (same scale as fused) ---
-        x_lo = xf[:, :self.K_low].contiguous()
-        packed_lo, sf_lo = quant_nvfp4_actmse(x_lo)
-        Alo = packed_lo.view(torch.float4_e2m1fn_x2)
-        sA_lo = to_blocked(sf_lo.view(torch.float8_e4m3fn))
-        Blo = self.W_lo_packed[:, :self.K_low // 2].contiguous().view(torch.float4_e2m1fn_x2)
-        lo = native_fp4_mm(Alo, Blo.t(), sA_lo, self._nb_sB_lo)   # bf16 [M,N]
+        lo = None
+        if not self.is_pure_mxfp8:
+            x_lo = xf[:, :self.K_low].contiguous()
+            packed_lo, sf_lo = quant_nvfp4_actmse(x_lo)
+            Alo = packed_lo.view(torch.float4_e2m1fn_x2)
+            sA_lo = to_blocked(sf_lo.view(torch.float8_e4m3fn))
+            Blo = self.W_lo_packed[:, :self.K_low // 2].contiguous().view(torch.float4_e2m1fn_x2)
+            lo = native_fp4_mm(Alo, Blo.t(), sA_lo, self._nb_sB_lo)   # bf16 [M,N]
 
         if self.is_pure_nvfp4:
             Y = lo
         else:
-            # --- high slice: REAL MXFP8 (BlockWise1x32, e8m0; same as fused) ---
             x_hi = xf[:, self.K_low:].contiguous()
             bytes_hi, sf_hi, _ = quantize_mxfp8_spec(x_hi)         # e4m3 bytes, e8m0 sf
             Ahi = bytes_hi.view(torch.float8_e4m3fn)
             sA_hi = to_blocked(sf_hi.view(torch.float8_e8m0fnu))
             Bhi = self.W_hi_bytes[:, :self.K_high].contiguous().view(torch.float8_e4m3fn)
             hi = native_mxfp8_mm(Ahi, Bhi.t(), sA_hi, self._nb_sB_hi)  # bf16 [M,N]
-            Y = lo + hi                                            # explicit add (reduction)
+            Y = hi if self.is_pure_mxfp8 else (lo + hi)
 
         if self.g_w != 1.0:
             Y = Y * self.g_w                                       # per-tensor global
@@ -939,7 +954,8 @@ class MixedQuantLinear(nn.Module):
         Used by the vLLM plugin for down_proj: the GEMV consumes an fp16
         activation (so the torch Hadamard must run first), while the GEMM route
         can use the fused Hadamard+pack producer instead."""
-        use_dec = (self._dg is not None and self.W_lo_dec is not None)
+        use_dec = (self._dg is not None and self.W_lo_dec is not None
+                   and not self.is_pure_mxfp8)
         if not use_dec:
             return False
         if M == 1:
@@ -1045,6 +1061,8 @@ class MixedQuantLinear(nn.Module):
         allocation's down_proj) is allowed — both hadamard_pack entries
         TORCH_CHECK `K_high % 32 == 0 || K_high == 0` and emit an (M, 0) high
         pair that the single-phase _gemm ignores."""
+        if self.is_pure_mxfp8:
+            return False
         if self.K_low_pad != self.K_low or self.K_high_pad != self.K_high:
             return False   # KDA-GB10 r3/r12: hpk producers do not emit the 128-pads yet
         if self.K == 8192:
@@ -1074,7 +1092,7 @@ class MixedQuantLinear(nn.Module):
 
     def can_gather_pack(self):
         """True iff forward_gather_pack is available (vllm-perf r3 lever 3)."""
-        return (self._qpfm is not None and not self.is_pure_nvfp4
+        return (self._qpfm is not None and not self.is_pure_nvfp4 and not self.is_pure_mxfp8
                 and self.K_low_pad == self.K_low and self.K_high_pad == self.K_high
                 and hasattr(self._qpfm, "quant_pack_float_mixed_gather"))
 

@@ -186,17 +186,18 @@ class PromixLinearMethod(LinearMethodBase):
         N = sum(output_partition_sizes)
         K_high = self.k_high
         K_low = K - K_high
-        assert K_low > 0 and K_low % 16 == 0 and K_high % 32 == 0, (self.key, K, K_high)
+        assert K_low >= 0 and K_low % 16 == 0 and K_high % 32 == 0 and (K_low > 0 or K_high > 0), (self.key, K, K_high)
         layer.logical_widths = output_partition_sizes
         layer.promix_N, layer.promix_K = N, K
         layer.promix_K_low, layer.promix_K_high = K_low, K_high
 
-        layer.register_parameter("weight_lo_packed", ModelWeightParameter(
-            data=torch.empty(N, K_low // 2, dtype=torch.uint8),
-            input_dim=1, output_dim=0, weight_loader=weight_loader))
-        layer.register_parameter("weight_lo_scale", GroupQuantScaleParameter(
-            data=torch.empty(N, K_low // 16, dtype=torch.uint8),
-            input_dim=1, output_dim=0, weight_loader=weight_loader))
+        if K_low > 0:
+            layer.register_parameter("weight_lo_packed", ModelWeightParameter(
+                data=torch.empty(N, K_low // 2, dtype=torch.uint8),
+                input_dim=1, output_dim=0, weight_loader=weight_loader))
+            layer.register_parameter("weight_lo_scale", GroupQuantScaleParameter(
+                data=torch.empty(N, K_low // 16, dtype=torch.uint8),
+                input_dim=1, output_dim=0, weight_loader=weight_loader))
         if K_high > 0:
             layer.register_parameter("weight_hi_bytes", ModelWeightParameter(
                 data=torch.empty(N, K_high, dtype=torch.uint8),
@@ -265,7 +266,7 @@ class PromixLinearMethod(LinearMethodBase):
 
         N, K = layer.promix_N, layer.promix_K
         K_low, K_high = layer.promix_K_low, layer.promix_K_high
-        dev = layer.weight_lo_packed.device
+        dev = layer.weight_lo_packed.device if K_low > 0 else layer.weight_hi_bytes.device
 
         gs = layer.weight_global_scale.data
         if torch.unique(gs).numel() != 1:
@@ -274,8 +275,13 @@ class PromixLinearMethod(LinearMethodBase):
                 f"({gs.tolist()}) — checkpoint must be shared-g re-quantized")
         g = float(gs[0])
 
-        physSFB_lo = cd.prepack_sf_fp4_b(
-            layer.weight_lo_scale.data.contiguous(), N, K_low)
+        if K_low > 0:
+            W_lo = layer.weight_lo_packed.data.contiguous()
+            physSFB_lo = cd.prepack_sf_fp4_b(
+                layer.weight_lo_scale.data.contiguous(), N, K_low)
+        else:
+            W_lo = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+            physSFB_lo = torch.empty((0,), dtype=torch.uint8, device=dev)
         if K_high > 0:
             W_hi = layer.weight_hi_bytes.data.contiguous()
             physSFB_hi = cd.prepack_sf_fp8_b(
@@ -286,26 +292,16 @@ class PromixLinearMethod(LinearMethodBase):
 
         packed = PackedWeight(
             N=N, K=K, K_low=K_low, K_high=K_high,
-            W_lo_packed=layer.weight_lo_packed.data.contiguous(),
+            W_lo_packed=W_lo,
             physSFB_lo=physSFB_lo,
             W_hi_bytes=W_hi, physSFB_hi=physSFB_hi,
             W_deq=None, bias=None, g_w=g)
-        # ATC27 Exp7 Part B: stash NATURAL per-block weight scales so the mql can
-        # build torch._scaled_mm_v2 SWIZZLE_32_4_4 operands for the Table-5 Row-1
-        # naive baseline. Gated on PROMIX_NAIVE_TWO_LAUNCH (independent of the
-        # secondary CUTLASS cross-check ext nb), and BEFORE weight_*_scale are
-        # deleted below. Zero footprint when OFF.
         if os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") == "1":
-            packed.W_lo_scale_nat = layer.weight_lo_scale.data.contiguous()
+            packed.W_lo_scale_nat = (layer.weight_lo_scale.data.contiguous()
+                                     if K_low > 0 else None)
             packed.W_hi_scale_nat = (layer.weight_hi_scale.data.contiguous()
                                      if K_high > 0 else None)
-        # vllm-perf r1: decode-GEMV buffers, derived at load time (no exporter /
-        # checkpoint change). The GEMV streams the SAME packed code bytes the
-        # fused GEMM uses (checkpoint weight_lo_packed == nv.pack_fp4 == the
-        # GEMV's even-k-low-nibble layout; weight_hi_bytes is raw FP8), plus raw
-        # FP32 effective block scales with the per-tensor g folded in — exactly
-        # pack_weight_mixed's W_*_dec/S_*_dec recipe.
-        if dg is not None:
+        if dg is not None and K_low > 0:
             packed.W_lo_dec = packed.W_lo_packed                     # shared bytes
             packed.W_hi_dec = packed.W_hi_bytes                      # shared bytes
             if (K_high > 0
