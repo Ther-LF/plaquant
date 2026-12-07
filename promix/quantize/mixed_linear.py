@@ -331,7 +331,7 @@ def _splitk_env_scale():
 class MixedQuantLinear(nn.Module):
     def __init__(self, packed, nv, mx, cd, out_dtype=torch.float16, qpf=None, dg=None,
                  qpfm=None, hpk=None, cd_bias=None, arn=None, hpk28=None, had28=None,
-                 cd_sm=None, cd_sk=None, cd_fk=None, cd_fk_spg=None):
+                 cd_sm=None, cd_sk=None, cd_fk=None, cd_fk_spg=None, nb=None):
         """
         Args:
             packed: PackedWeight from pack_weight_mixed.
@@ -448,6 +448,9 @@ class MixedQuantLinear(nn.Module):
         # K_high >= 128). Routed by the measured _FK_SPG_TABLE_GB10 windows;
         # consumes the same packed codes + physical SF buffers (run_prepacked).
         self._cd_fk_spg = cd_fk_spg
+        # ATC27 Exp7 Part B: stock-CUTLASS naive two-launch baseline ext
+        # (naive_cutlass_baseline_ext). None unless PROMIX_NAIVE_TWO_LAUNCH=1.
+        self._nb = nb
         # vllm-perf r4 lever 1: Marlin W4A16 small-M route state (MarlinLow from
         # promix.vllm_integ.marlin_w4a16, attached by the vLLM plugin via
         # attach_marlin). Routed by the measured _MARLIN_TABLE windows; takes
@@ -764,36 +767,50 @@ class MixedQuantLinear(nn.Module):
 
     def _forward_naive_two_launch(self, x2d, in_shape, M):
         """ATC27 Exp7 Part B measured 'naive two-launch' baseline (Table 5
-        Row 1). Unfused pack + separate NVFP4 (low) / MXFP8 (high) GEMM
-        launches + HBM elementwise add. Branches ONLY on static
-        self.is_pure_nvfp4 / self.K_high -> CUDA-graph + torch.compile safe
-        (runs inside the opaque promix_linear op; same pattern as every route).
+        Row 1). 100%-STOCK CUTLASS: two official SM120 block-scaled GEMMs, no
+        fused accumulator.
 
-        Numerics note: fused does g*(acc_lo+acc_hi) in ONE epilogue; two-launch
-        does round(g*acc_lo)+round(g*acc_hi) — algebraically equal, cosine ~1.0
-        (bf16-store + fp16-cast numerics class, same as Row 2)."""
-        # (1) unfused activation prep: TWO independent pack launches (qpf path).
-        #     Row-1 env sets PROMIX_QPFM=0 so _pack_activation already takes the
-        #     two-launch qpf branch; assert to make the baseline explicit.
+          Launch 1: CUTLASS example-79a NVFP4 GEMM over K_low      -> Y_low [M,N]
+          Launch 2: CUTLASS builder MXFP8xMXFP8 GEMM over K_high WITH the
+                    official LinearCombination epilogue residual-add
+                    (beta=1.0, source=Y_low): D = g*acc_mx + 1.0*Y_low.
+
+        The "+ reduction" of the two-GEMM baseline is carried by CUTLASS's own
+        epilogue (CUTLASS ships no standalone 2-tensor add device kernel; the
+        epilogue residual-add is the sanctioned, strongest, fully-official
+        form). Both GEMMs consume the SAME prepacked operands + interleaved SFs
+        the fused path uses (identical Sm1xxBlkScaledConfig atom), so the
+        quantized values are bit-identical to the fused kernel's inputs.
+
+        Branches ONLY on static self.is_pure_nvfp4 / self.K_high -> CUDA-graph +
+        torch.compile safe (runs inside the opaque promix_linear op).
+
+        NOTE: our own single_mxfp8_gemm_prepacked (forked-glue single-phase) is
+        intentionally NOT used here — it stays in the tree, default-OFF, for a
+        future pure-fusion ablation row. The Table-5 Row-1 baseline must be
+        stock CUTLASS so it cannot be accused of being a hobbled baseline."""
         assert self._qpfm is None, "naive two-launch requires PROMIX_QPFM=0"
+        assert self._nb is not None, \
+            "naive two-launch requires the stock-CUTLASS baseline ext " \
+            "(PROMIX_NAIVE_TWO_LAUNCH=1 so load_naive_baseline() built it)"
+        # (1) unfused activation prep: TWO independent pack launches (qpf path).
         A_lo, pSFA_lo, A_hi, pSFA_hi = self._pack_activation(x2d)
 
-        if self.is_pure_nvfp4:                         # K_high==0: ONE NVFP4 GEMM
-            Y = self._cd.single_nvfp4_gemm_prepacked(  # (no empty kernel -> fair)
+        if self.is_pure_nvfp4:                          # K_high==0: ONE NVFP4 GEMM
+            Y = self._nb.baseline_nvfp4_gemm(           # stock 79a, beta=0
                 A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
-                M, self.N, self.K_low_pad, self.g_w)   # bf16 [M,N], g in alpha
-        else:                                          # mixed: TWO GEMMs + HBM add
-            # Launch 1: NVFP4 low slice (g folded via epilogue alpha)
-            Y_lo = self._cd.single_nvfp4_gemm_prepacked(
+                M, self.N, self.K_low_pad, self.g_w)    # bf16 [M,N], g in alpha
+        else:                                           # mixed: TWO stock GEMMs
+            # Launch 1: stock CUTLASS NVFP4 low slice (g via epilogue alpha)
+            Y_lo = self._nb.baseline_nvfp4_gemm(
                 A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
-                M, self.N, self.K_low_pad, self.g_w)   # bf16 [M,N]
-            # Launch 2: MXFP8 high slice (g folded via epilogue alpha)
-            Y_hi = self._cd.single_mxfp8_gemm_prepacked(
-                A_hi, pSFA_hi, self.W_hi_bytes, self.physSFB_hi,
-                M, self.N, self.K_high_pad, self.g_w)  # bf16 [M,N]
-            # Launch 3: HBM elementwise add
-            Y = Y_lo + Y_hi
-        D = Y.to(self.out_dtype)                       # bf16 -> fp16 (Row-2 numerics class)
+                M, self.N, self.K_low_pad, self.g_w)    # bf16 [M,N]
+            # Launch 2: stock CUTLASS MXFP8 high slice + official epilogue
+            # residual-add of Y_lo (beta=1): Y = g*acc_mx + Y_lo
+            Y = self._nb.baseline_mxfp8_gemm_residual(
+                A_hi, pSFA_hi, self.W_hi_bytes, self.physSFB_hi, Y_lo,
+                M, self.N, self.K_high_pad, self.g_w)   # bf16 [M,N]
+        D = Y.to(self.out_dtype)                        # bf16 -> fp16 (Row-2 numerics class)
         if self.bias is not None:
             D = D + self.bias.to(D.dtype)
         return D.reshape(*in_shape[:-1], self.N)

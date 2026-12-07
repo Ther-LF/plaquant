@@ -209,6 +209,19 @@ def load_had_pack():
     return hpk, hpk28
 
 
+def load_naive_baseline():
+    """ATC27 Exp7 Part B: stock-CUTLASS naive two-launch baseline ext
+    (naive_cutlass_baseline_ext). Two 100%-official SM120 block-scaled GEMMs —
+    NVFP4 (example 79a) for the low slice + MXFP8xMXFP8 (example 79c builder
+    config, both operands mx_float8_t) with the official epilogue residual-add
+    (beta=1, source=Y_low) for the high slice + reduction. Only loaded when
+    PROMIX_NAIVE_TWO_LAUNCH=1 (the Table-5 Row-1 measured baseline); default
+    OFF returns None so production never builds/uses it."""
+    if os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") != "1":
+        return None
+    return _load_ext("naive_base", "naive_cutlass_baseline_ext.cu")
+
+
 def load_decode_gemv():
     """Decode GEMV ext (vllm-perf r1): weight-only W4A16 / legacy W4A4 GEMVs for
     small-M (captured decode batch) steps. Returns None when disabled via

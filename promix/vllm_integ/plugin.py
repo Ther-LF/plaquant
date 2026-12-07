@@ -229,7 +229,7 @@ class PromixLinearMethod(LinearMethodBase):
                                                load_smallm, load_qpfm, load_had_pack,
                                                load_splitk, load_norm_pack,
                                                load_cd_bias, load_fk_smallk,
-                                               load_fk_spg)
+                                               load_fk_spg, load_naive_baseline)
         cd, qpf = load_kernels()
         dg = load_decode_gemv()   # None when PROMIX_DECODE_GEMV=0
         # vllm-perf r2: small-M GEMM configs (lever 1), single-launch mixed pack
@@ -251,6 +251,10 @@ class PromixLinearMethod(LinearMethodBase):
         # toolchain can't build them (routes silently stay on castfold).
         cd_fk = load_fk_smallk()
         cd_fk_spg = load_fk_spg()
+        # ATC27 Exp7 Part B: stock-CUTLASS naive two-launch baseline (Table 5
+        # Row 1). None unless PROMIX_NAIVE_TWO_LAUNCH=1 (default OFF => never
+        # built/used in production).
+        nb = load_naive_baseline()
         vrq = None
         if self.kind in ("qkv_proj", "gate_up_proj") and not self.reordered:
             # norm->pack fusion producer can't express the ring-reorder gather
@@ -327,7 +331,7 @@ class PromixLinearMethod(LinearMethodBase):
                                out_dtype=torch.float16, qpf=qpf, dg=dg,
                                qpfm=qpfm, cd_sm=cd_sm, cd_sk=cd_sk,
                                cd_bias=cd_bias, cd_fk=cd_fk, cd_fk_spg=cd_fk_spg,
-                               hpk=hpk, hpk28=hpk28,
+                               hpk=hpk, hpk28=hpk28, nb=nb,
                                had28=None if had_K is None else had_K.cpu())
         layer.promix_mql = mql.to(dev)
 
