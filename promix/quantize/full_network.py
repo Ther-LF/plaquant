@@ -385,7 +385,7 @@ def wire_real_kernel(model, packed, nv, mx, cd, qpf=None, dg=None, out_dtype=tor
         # (prefill only: with `dg` wired, M==1 takes the decode GEMV, whose
         # input is the materialized h — do not reroute it.)
         if ((hpk is not None or hpk28 is not None) and short == "down_proj" and dg is None
-                and hasattr(mql, "forward_swiglu_pack")):
+                and pk.K_low > 0 and hasattr(mql, "forward_swiglu_pack")):
             wrapper.fused_swiglu_had = True
         # round-26 lever B: fused residual-add + RMSNorm + quant/pack producer.
         # Requires the prefill GEMM path (not decode: M==1 uses the GEMV whose
@@ -396,6 +396,7 @@ def wire_real_kernel(model, packed, nv, mx, cd, qpf=None, dg=None, out_dtype=tor
         # cos 0.9889 < 0.99999 gate. Kept available behind `norm_pack=True` for
         # further work (see docs/edge_fusion_report.md).
         if (norm_pack and arn is not None and dg is None and not wrapper.online_full_had
+                and pk.K_low > 0 and pk.K_high > 0
                 and short in ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")):
             wrapper.norm_pack = True
         # Prefill-fusion lever (down_proj online Hadamard only): fold 1/sqrt(n)

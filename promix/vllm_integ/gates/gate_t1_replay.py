@@ -36,10 +36,8 @@ sys.path.insert(0, REPO)
 sys.path.insert(0, KERN)
 os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0a")
 
-from promix.eval.full_network_realkernel import load_kernels  # noqa: E402
 from promix.quantize.mixed_linear import MixedQuantLinear  # noqa: E402
 from promix.quantize.weight_pack import PackedWeight  # noqa: E402
-from promix.quantize.hadamard import matmul_hadU_cuda, get_hadK  # noqa: E402
 
 MERGE_MEMBERS = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
@@ -59,21 +57,33 @@ def build_mql(state, members, cd, qpf, dev):
     def cat(sfx):
         return torch.cat([state[m + "." + sfx].to(dev) for m in members], 0).contiguous()
 
-    W_lo = cat("weight_lo_packed")
-    SF_lo = cat("weight_lo_scale")
-    N, K_low = W_lo.shape[0], W_lo.shape[1] * 2
-    if (members[0] + ".weight_hi_bytes") in state:
+    has_lo = (members[0] + ".weight_lo_packed") in state
+    has_hi = (members[0] + ".weight_hi_bytes") in state
+    assert has_lo or has_hi, f"{members}: missing both lo and hi weights"
+    if has_lo:
+        W_lo = cat("weight_lo_packed")
+        SF_lo = cat("weight_lo_scale")
+        N, K_low = W_lo.shape[0], W_lo.shape[1] * 2
+        phys_lo = cd.prepack_sf_fp4_b(SF_lo, N, K_low)
+    else:
+        W_lo = None
+        K_low = 0
+        phys_lo = torch.empty((0,), dtype=torch.uint8, device=dev)
+    if has_hi:
         W_hi, SF_hi = cat("weight_hi_bytes"), cat("weight_hi_scale")
+        N = W_hi.shape[0]
         K_high = W_hi.shape[1]
         phys_hi = cd.prepack_sf_fp8_b(SF_hi, N, K_high)
     else:
         K_high = 0
         W_hi = torch.empty((N, 0), dtype=torch.uint8, device=dev)
         phys_hi = torch.empty((0,), dtype=torch.uint8, device=dev)
+    if W_lo is None:
+        W_lo = torch.empty((N, 0), dtype=torch.uint8, device=dev)
     gs = torch.cat([state[m + ".weight_global_scale"].to(dev) for m in members])
     assert torch.unique(gs).numel() == 1
     pk = PackedWeight(N=N, K=K_low + K_high, K_low=K_low, K_high=K_high,
-                      W_lo_packed=W_lo, physSFB_lo=cd.prepack_sf_fp4_b(SF_lo, N, K_low),
+                      W_lo_packed=W_lo, physSFB_lo=phys_lo,
                       W_hi_bytes=W_hi, physSFB_hi=phys_hi, W_deq=None,
                       bias=None, g_w=float(gs[0]))
     return MixedQuantLinear(pk, nv=None, mx=None, cd=cd,
@@ -82,6 +92,8 @@ def build_mql(state, members, cd, qpf, dev):
 
 @torch.no_grad()
 def main():
+    from promix.eval.full_network_realkernel import load_kernels
+    from promix.quantize.hadamard import matmul_hadU_cuda, get_hadK
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--capture", required=True)

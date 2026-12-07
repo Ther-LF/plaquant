@@ -39,10 +39,10 @@ def register_layer(run, N: int, mql=None, vrq=None) -> int:
 
 def handle_can_norm_fuse(handle: int) -> bool:
     """True iff the r3 norm->quant_pack fusion pass may rewrite this layer:
-    the fused kernel needs a dual-format split (K_high>0) and the vrq ext."""
+    the fused kernel needs a dual-format split (K_low>0 and K_high>0) and the vrq ext."""
     e = _REGISTRY[handle]
     return (e.get("mql") is not None and e.get("vrq") is not None
-            and e["mql"].K_high > 0)
+            and e["mql"].K_low > 0 and e["mql"].K_high > 0)
 
 
 def _promix_linear(x: torch.Tensor, handle: int) -> torch.Tensor:

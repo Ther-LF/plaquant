@@ -246,15 +246,27 @@ def export_checkpoint(model, packed, meta, linear_sf, out_dir, config,
     save_file(state, os.path.join(out_dir, "model.safetensors"))
     print(f"wrote model.safetensors ({len(state)} tensors)", flush=True)
 
+    from promix.quantize.adaptive import compute_avg_fp8_stats
+    bit_stats = compute_avg_fp8_stats(
+        [(k, v["N"], v["K"], v["K_high"]) for k, v in meta.items()]
+    )
+
     o_proj_reorder = any(p.endswith(".o_proj") for p in order_map)
     d = model.config.to_dict()
-    d["architectures"] = ["LlamaForCausalLM"]
+    if not d.get("architectures"):
+        d["architectures"] = ["LlamaForCausalLM"]
     d["tie_word_embeddings"] = False
     d["torch_dtype"] = "float16"
+    req_high_frac = (provenance.get("budget_frac")
+                     if provenance and provenance.get("budget_frac") is not None
+                     else config["quantize"]["high_fraction"])
     d["quantization_config"] = {
         "quant_method": "promix",
         "fmt": "nvfp4(low)+mxfp8(high)",
-        "high_fraction": config["quantize"]["high_fraction"],
+        "high_fraction": req_high_frac,
+        "avg_fp8_ch": bit_stats["avg_fp8_ch"],
+        "avg_fp8_param": bit_stats["avg_fp8_param"],
+        "avg_linear_bits": bit_stats["avg_linear_bits"],
         "k_high": k_high_map,
         "hadamard_down_proj": True,
         "had_mode": os.environ.get("PROMIX_HAD_MODE", "fp16"),
@@ -286,8 +298,13 @@ def export_checkpoint(model, packed, meta, linear_sf, out_dir, config,
     with open(os.path.join(out_dir, "promix_export_meta.json"), "w") as f:
         json.dump({"reference_ppl_sharedg": ref_ppl_sharedg,
                    "reference_ppl_perproj_g": ref_ppl_perproj,
+                   "avg_fp8_ch": bit_stats["avg_fp8_ch"],
+                   "avg_fp8_param": bit_stats["avg_fp8_param"],
+                   "avg_linear_bits": bit_stats["avg_linear_bits"],
                    "per_linear": {k: v for k, v in meta.items()}}, f, indent=2)
-    print(f"wrote config.json + tokenizer + meta -> {out_dir}", flush=True)
+    print(f"wrote config.json + tokenizer + meta -> {out_dir} "
+          f"(avg_fp8_param={bit_stats['avg_fp8_param']:.4f} "
+          f"avg_linear_bits={bit_stats['avg_linear_bits']:.4f})", flush=True)
 
 
 def _lm_head_weight(model):
@@ -419,9 +436,12 @@ def main():
             cleanup_memory()
             total_rings = sum(stats[n]["nr"] for n in stats)
             if args.unified_7proj:
-                chosen, oproj_orders = rv.measured_alloc_7proj(stats, budget_frac)
+                if args.alloc == "measured":
+                    chosen, oproj_orders = rv.measured_alloc_7proj(stats, budget_frac)
+                else:
+                    chosen, oproj_orders = rv.uniform_alloc_7proj(stats, budget_frac)
                 nsel = sum(len(v) for v in chosen.values())
-                print(f"ALLOC[unified_7proj] total_rings={total_rings} sel={nsel} "
+                print(f"ALLOC[unified_7proj,{args.alloc}] total_rings={total_rings} sel={nsel} "
                       f"(frac={nsel/total_rings:.4f})", flush=True)
             else:
                 budget = int(round(budget_frac * total_rings))

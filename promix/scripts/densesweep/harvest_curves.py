@@ -40,10 +40,19 @@ def jload(p):
 
 
 def meta_bits(meta):
-    """exact realized (bits, fp8_frac) from export meta per_linear K splits"""
+    """Exact parameter/FLOPs-weighted (bits, fp8_frac) from export meta per_linear."""
+    if meta.get("avg_linear_bits") is not None and meta.get("avg_fp8_param") is not None:
+        return float(meta["avg_linear_bits"]), float(meta["avg_fp8_param"])
     pl = meta.get("per_linear", {})
-    tot = sum(v["K"] for v in pl.values())
-    hi = sum(v["K_high"] for v in pl.values())
+    if not pl:
+        return None, None
+    has_n = all("N" in v for v in pl.values())
+    if has_n:
+        tot = sum(v["N"] * v["K"] for v in pl.values())
+        hi = sum(v["N"] * v["K_high"] for v in pl.values())
+    else:
+        tot = sum(v["K"] for v in pl.values())
+        hi = sum(v["K_high"] for v in pl.values())
     if not tot:
         return None, None
     return (((tot - hi) * BPW_FP4 + hi * BPW_FP8) / tot, hi / tot)
@@ -117,10 +126,13 @@ def harvest_accuracy(repo):
             j = jload(g)
             if not j or "wikitext" not in j:
                 continue
-            frac = j.get("avg_fp8")
+            frac = j.get("avg_fp8_param", j.get("avg_fp8"))
+            bits = j.get("avg_linear_bits")
+            if bits is None and frac is not None:
+                bits = 4.5 + 3.75 * frac
             row = dict(model=size, r=float(rtxt),
                        realized_fp8=frac,
-                       bits=(4.5 + 3.75 * frac) if frac is not None else None,
+                       bits=bits,
                        wiki_ppl=j["wikitext"], c4_ppl=j.get("c4"),
                        total_rings=j.get("alloc_meta", {}).get("total_rings"),
                        sel_rings=j.get("alloc_meta", {}).get("sel_rings"))

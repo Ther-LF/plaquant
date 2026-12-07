@@ -40,8 +40,9 @@ def main():
         results = {}
         for prefix, mod in promix_layers(model):
             mql = mod.promix_mql
-            exp = expected_merged_buffers(state, prefix, cd,
-                                          device=mql.W_lo_packed.device)
+            dev_mql = (mql.W_hi_bytes.device if mql.K_low == 0
+                       else mql.W_lo_packed.device)
+            exp = expected_merged_buffers(state, prefix, cd, device=dev_mql)
             r = {
                 "W_lo_packed": torch.equal(mql.W_lo_packed, exp["W_lo_packed"]),
                 "physSFB_lo": torch.equal(mql.physSFB_lo, exp["physSFB_lo"]),

@@ -979,6 +979,8 @@ class MixedQuantLinear(nn.Module):
         vllm-ring512: pure-NVFP4 Linears (K_high==0) need NO high companion at
         all — marlin alone covers the whole weight, so the dg/S_hi_dec/hi_add
         requirements are waived."""
+        if self.is_pure_mxfp8:
+            return False
         if self.is_pure_nvfp4:
             if self._dg is None:
                 return False

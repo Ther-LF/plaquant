@@ -350,7 +350,7 @@ class PromixLinearMethod(LinearMethodBase):
                                                     marlin_hi_enabled,
                                                     prepack_marlin_high,
                                                     prepack_marlin_low)
-        if marlin_enabled() and dg is not None:
+        if marlin_enabled() and dg is not None and K_low > 0:
             try:
                 ml = prepack_marlin_low(packed.W_lo_packed,
                                         layer.weight_lo_scale.data.contiguous(),

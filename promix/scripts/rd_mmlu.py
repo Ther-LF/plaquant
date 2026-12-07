@@ -47,17 +47,31 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "promix", "scripts"))
 
-import transformers
+try:
+    import transformers
+    from promix.utils import DEV, cleanup_memory
+    from promix.eval import ptq as ptqmod
+    from promix.eval.evaluator import evaluate_ppl
+    from promix.eval.data import get_wikitext2, get_c4
+    from promix.quantize import quant_utils as qu
 
-from promix.utils import DEV, cleanup_memory
-from promix.eval import ptq as ptqmod
-from promix.eval.evaluator import evaluate_ppl
-from promix.eval.data import get_wikitext2, get_c4
-from promix.quantize import quant_utils as qu
+    import rd_validity as rv
+    import rd_ron
+    import rd_metrics as rm
+except ImportError:
+    transformers = None
+    DEV = cleanup_memory = ptqmod = evaluate_ppl = get_wikitext2 = get_c4 = None
+    qu = rv = rd_ron = rm = None
 
-import rd_validity as rv
-import rd_ron
-import rd_metrics as rm
+
+def validate_unified_alloc(unified_7proj: bool, alloc: str) -> None:
+    """Reject --unified_7proj combined with legacy positional --alloc uniform."""
+    if unified_7proj and alloc == "uniform":
+        raise ValueError(
+            "--unified_7proj cannot be combined with --alloc uniform (which skips "
+            "o_proj column ordering); use --alloc var_uniform for unclamped "
+            "per-layer uniform fixed-fraction allocation."
+        )
 
 MMLU_GROUPS = ("mmlu", "mmlu_humanities", "mmlu_other",
                "mmlu_social_sciences", "mmlu_stem")
@@ -134,6 +148,7 @@ def build_newrecipe(config, args):
     ring_r1 = args.substrate == "ring"
     unified = bool(getattr(args, "unified_7proj", False))
     hb = int(getattr(args, "head_block", 32))
+    validate_unified_alloc(unified, args.alloc)
     chosen = None
     oproj_orders = None
     if args.alloc in ("measured", "global_var", "var_uniform"):
@@ -221,6 +236,7 @@ def main():
                     help="lm-eval per-task doc limit (smoke only)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    validate_unified_alloc(args.unified_7proj, args.alloc)
 
     config = ptqmod.load_config(os.path.join(REPO, args.config))
     config = rd_ron.resolve_paths(config)

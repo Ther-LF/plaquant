@@ -12,7 +12,10 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 import torch  # noqa: E402
 
-import promix.vllm_integ.plugin  # noqa: F401,E402  (registers "promix")
+try:
+    import promix.vllm_integ.plugin  # noqa: F401,E402  (registers "promix")
+except ImportError:
+    pass
 
 MERGE_MEMBERS = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
@@ -56,22 +59,33 @@ def expected_merged_buffers(state, prefix, cd, device="cuda"):
         ts = [state[m + "." + suffix].to(device) for m in members]
         return torch.cat(ts, dim=0).contiguous()
 
-    W_lo = cat("weight_lo_packed")
-    SF_lo = cat("weight_lo_scale")
-    N = W_lo.shape[0]
-    K_low = W_lo.shape[1] * 2
+    has_lo = (members[0] + ".weight_lo_packed") in state
     has_hi = (members[0] + ".weight_hi_bytes") in state
+    assert has_lo or has_hi, f"{prefix}: checkpoint missing both lo and hi weights"
+    if has_lo:
+        W_lo = cat("weight_lo_packed")
+        SF_lo = cat("weight_lo_scale")
+        N = W_lo.shape[0]
+        K_low = W_lo.shape[1] * 2
+    else:
+        W_lo = None
+        SF_lo = None
+        K_low = 0
     if has_hi:
         W_hi = cat("weight_hi_bytes")
         SF_hi = cat("weight_hi_scale")
+        N = W_hi.shape[0]
         K_high = W_hi.shape[1]
     else:
         W_hi = torch.empty((N, 0), dtype=torch.uint8, device=device)
         SF_hi = None
         K_high = 0
+    if W_lo is None:
+        W_lo = torch.empty((N, 0), dtype=torch.uint8, device=device)
     gs = torch.cat([state[m + ".weight_global_scale"].to(device) for m in members])
     assert torch.unique(gs).numel() == 1, (prefix, gs)
-    phys_lo = cd.prepack_sf_fp4_b(SF_lo, N, K_low)
+    phys_lo = (cd.prepack_sf_fp4_b(SF_lo, N, K_low) if K_low > 0
+               else torch.empty((0,), dtype=torch.uint8, device=device))
     phys_hi = (cd.prepack_sf_fp8_b(SF_hi, N, K_high) if K_high > 0
                else torch.empty((0,), dtype=torch.uint8, device=device))
     out = dict(W_lo_packed=W_lo, physSFB_lo=phys_lo, W_hi_bytes=W_hi,

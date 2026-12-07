@@ -27,22 +27,18 @@ def test_mixed_linear_allows_klow_zero_and_disables_gather_pack():
 
 def test_plugin_register_weights_allows_klow_zero():
     pytest.importorskip("vllm")
-    from promix.vllm_integ.plugin import PromixLinearMethod
+    from promix.vllm_integ.plugin import PromixConfig, PromixLinearMethod
 
-    class FakeCfg:
-        k_high_map = {"layers.0.self_attn.o_proj": 4096}
-        reordered_prefixes = set()
-        hadamard_down_proj = False
-        fold_had_scale = True
-        weight_two_level = True
-        out_dtype = "float16"
-
-    m = PromixLinearMethod.__new__(PromixLinearMethod)
-    m.cfg = FakeCfg()
-    m.key = "layers.0.self_attn.o_proj"
-    m.kind = "o_proj"
-    m.k_high = 4096
-    m.reordered = False
+    cfg = PromixConfig.from_config({
+        "quant_method": "promix",
+        "k_high": {"layers.0.self_attn.o_proj": 4096},
+        "reordered_prefixes": [],
+        "hadamard_down_proj": False,
+        "fold_had_scale": True,
+        "weight_two_level": True,
+        "out_dtype": "float16",
+    })
+    m = PromixLinearMethod(cfg, prefix="model.layers.0.self_attn.o_proj")
     layer = torch.nn.Module()
     m.create_weights(
         layer,
@@ -80,4 +76,4 @@ def test_mixed_linear_klow_zero_gpu_cosine_and_m64():
         cos = torch.nn.functional.cosine_similarity(
             y_real.flatten(), y_ref.flatten(), dim=0
         ).item()
-        assert cos >= 0.9995, f"M={M}: cos={cos}"
+        assert cos >= 0.9999, f"M={M}: cos={cos}"

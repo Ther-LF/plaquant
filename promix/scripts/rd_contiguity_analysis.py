@@ -15,6 +15,8 @@ global_var is `clamp_chosen`-ed. clamp_fired recorded regardless.
 
 Run once per (model, b); emits docs/rd_atc27_contiguity/data/{short}_b{b}.json.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -22,6 +24,8 @@ import os
 import sys
 
 import torch
+
+from promix.quantize.adaptive import compute_avg_fp8_stats
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if REPO not in sys.path:
@@ -119,10 +123,69 @@ def agg(vals):
     return dict(mean=mean, median=median, p10=p10, min=v[0], n=n)
 
 
+def _oproj_physical_subblocks(S, st, metric="deltaD"):
+    """Map selected o_proj macro-group indices back to physical 32-ch sub-block IDs."""
+    key = "macro_subs_deltaD" if metric == "deltaD" else "macro_subs_var"
+    macro_subs = st.get(key)
+    if macro_subs is None:
+        return None
+    phys = set()
+    for m in S:
+        phys.update(macro_subs[m])
+    return phys
+
+
+def allocation_bit_stats(chosen, stats):
+    """Compute channel- and parameter-weighted FP8 fractions and linear bits from chosen + stats."""
+    layers_info = []
+    for name, st in stats.items():
+        d = int(st["d"])
+        nr = int(st["nr"])
+        out_f = int(st.get("out_features", d))
+        k_high = len(chosen.get(name, set())) * (d // nr)
+        layers_info.append((name, out_f, d, k_high))
+    return compute_avg_fp8_stats(layers_info)
+
+
+def oproj_per_head_histogram(chosen, stats, head_dim=128, metric="deltaD"):
+    """Compute per-head FP8 sub-block counts & global histogram across all o_proj layers."""
+    per_layer = {}
+    global_hist = {}
+    for name, st in stats.items():
+        if short_name(name) != "o_proj":
+            continue
+        hb = int(st.get("head_block", 32))
+        subs_per_head = head_dim // hb
+        num_heads = int(st["d"]) // head_dim
+        phys = _oproj_physical_subblocks(chosen.get(name, set()), st, metric=metric)
+        if phys is None:
+            continue
+        counts = [0] * num_heads
+        for s_idx in phys:
+            h = s_idx // subs_per_head
+            if 0 <= h < num_heads:
+                counts[h] += 1
+        l_hist = {}
+        for c in counts:
+            k = str(c)
+            l_hist[k] = l_hist.get(k, 0) + 1
+            global_hist[k] = global_hist.get(k, 0) + 1
+        per_layer[name] = dict(
+            layer=layer_idx(name),
+            num_heads=num_heads,
+            subs_per_head=subs_per_head,
+            head_fp8_blocks=counts,
+            histogram=l_hist,
+            min_blocks=min(counts) if counts else 0,
+            max_blocks=max(counts) if counts else 0,
+        )
+    return dict(head_dim=head_dim, global_histogram=global_hist, per_layer=per_layer)
+
+
 # ---------------------------------------------------------------------------
 # Contiguity metrics for one allocation {name: set(fp8 ring idx)}.
 # ---------------------------------------------------------------------------
-def contiguity_metrics(chosen, stats, oproj_orders=None):
+def contiguity_metrics(chosen, stats, oproj_orders=None, metric="deltaD"):
     has_oproj = any(short_name(n) == "o_proj" for n in stats)
     groups = {
         "pca_projs": PCA_PROJS,
@@ -135,17 +198,30 @@ def contiguity_metrics(chosen, stats, oproj_orders=None):
     for name, S in chosen.items():
         nr = stats[name]["nr"]
         k = len(S)
+        phys_sub = _oproj_physical_subblocks(S, stats[name], metric=metric)
         if oproj_orders is not None and name in oproj_orders:
             ord_t = oproj_orders[name]
             zg = bool(torch.equal(ord_t.cpu(), torch.arange(ord_t.numel(), dtype=ord_t.dtype)))
+        elif phys_sub is not None:
+            nb = stats[name]["d"] // int(stats[name].get("head_block", 32))
+            zg = is_zero_gather(phys_sub, nb)
         else:
             zg = is_zero_gather(S, nr)
+        if phys_sub is not None:
+            nb = stats[name]["d"] // int(stats[name].get("head_block", 32))
+            tail_flag = is_tail_block(phys_sub, nb)
+            n_seg = num_segments(phys_sub)
+        else:
+            tail_flag = is_tail_block(S, nr)
+            n_seg = num_segments(S)
         per_layer[name] = dict(
             short=short_name(name), layer=layer_idx(name), nr=nr, k=k,
             k_high=k * (stats[name]["d"] // nr),
             zero_gather=zg,
-            mixed=(0 < k < nr), tail=is_tail_block(S, nr),
-            num_segments=num_segments(S), rings=sorted(S))
+            mixed=(0 < k < nr), tail=tail_flag,
+            num_segments=n_seg, rings=sorted(S))
+        if phys_sub is not None:
+            per_layer[name]["physical_subblocks"] = sorted(phys_sub)
 
     out = {}
     for gname, shorts in groups.items():
@@ -242,18 +318,42 @@ def analyze_allocation_contiguity(stats, chosen, oproj_orders=None):
 
 
 def jaccard_and_khigh(ch_m, ch_g, stats):
-    inter = union = 0
+    """Channel-weighted physical Jaccard overlap and K_high agreement.
+
+    For o_proj macro-groups (macro_subs_deltaD vs macro_subs_var), maps selected
+    macro-group indices back to physical head_block sub-block IDs before
+    intersecting so disjoint head/sub-block selections are never confounded by
+    rank-index collisions. Standard rings are weighted by ring width (d // nr)
+    and o_proj sub-blocks by head_block so every channel has equal weight.
+    """
+    inter_ch = union_ch = 0
+    op_inter_ch = op_union_ch = 0
     khigh_agree = total = 0
-    for name in stats:
+    for name, st in stats.items():
         Sm, Sg = ch_m.get(name, set()), ch_g.get(name, set())
-        inter += len(Sm & Sg)
-        union += len(Sm | Sg)
+        phys_m = _oproj_physical_subblocks(Sm, st, metric="deltaD")
+        phys_g = _oproj_physical_subblocks(Sg, st, metric="var")
+        if phys_m is not None and phys_g is not None:
+            hb = int(st.get("head_block", 32))
+            ic = len(phys_m & phys_g) * hb
+            uc = len(phys_m | phys_g) * hb
+            inter_ch += ic
+            union_ch += uc
+            op_inter_ch += ic
+            op_union_ch += uc
+        else:
+            rw = int(st["d"]) // int(st["nr"])
+            inter_ch += len(Sm & Sg) * rw
+            union_ch += len(Sm | Sg) * rw
         total += 1
         if len(Sm) == len(Sg):
             khigh_agree += 1
-    return dict(jaccard=(inter / union if union else 1.0),
-                khigh_agree_frac=(khigh_agree / total if total else None),
-                khigh_agree_layers=khigh_agree, total_layers=total)
+    out = dict(jaccard=(inter_ch / union_ch if union_ch else 1.0),
+               khigh_agree_frac=(khigh_agree / total if total else None),
+               khigh_agree_layers=khigh_agree, total_layers=total)
+    if op_union_ch > 0:
+        out["oproj_jaccard"] = op_inter_ch / op_union_ch
+    return out
 
 
 def main():
@@ -276,6 +376,8 @@ def main():
                     help="comma list of r budgets; default full 7-point grid")
     ap.add_argument("--out_dir",
                     default="/home/luofan/plaquant/docs/rd_atc27_contiguity/data")
+    ap.add_argument("--out", default=None,
+                    help="explicit output JSON path (overrides --out_dir default filename)")
     ap.add_argument("--model_override", default=None,
                     help="local model dir (keeps basename-keyed artifacts; used "
                          "for Qwen whose HF weights are not cached)")
@@ -300,6 +402,7 @@ def main():
           f"rs={r_list} basis={os.path.basename(config['paths']['basis'])}", flush=True)
 
     # --- single forward: build_base(ring_r1=True) + collect_stats -----------
+    from promix.quantize.rotation import config_head_dim
     tok = transformers.AutoTokenizer.from_pretrained(model_name)
     calib = get_wikitext2(nsamples=args.calib_samples,
                           seed=config["calibration"].get("seed", 0),
@@ -307,6 +410,7 @@ def main():
     cmodel = rv.build_base(config, r1_off=False, ring_r1=True, ring_size=b,
                            ring_r2=args.unified_7proj, head_block=args.head_block,
                            alloc_oproj=args.unified_7proj)
+    head_dim = config_head_dim(cmodel.config)
     cmodel.to(DEV)
     stats = rv.collect_stats(cmodel, calib, max_tokens=args.collect_tokens,
                              ring=b, alloc_oproj=args.unified_7proj,
@@ -340,12 +444,19 @@ def main():
             ch_g = rv.clamp_chosen(ch_g_raw, stats)
             ord_m = ord_g = None
 
-        mm = contiguity_metrics(ch_m, stats, oproj_orders=ord_m)
-        gm = contiguity_metrics(ch_g, stats, oproj_orders=ord_g)
+        mm = contiguity_metrics(ch_m, stats, oproj_orders=ord_m, metric="deltaD")
+        gm = contiguity_metrics(ch_g, stats, oproj_orders=ord_g, metric="var")
         mm["clamp_fired"] = clamp_m
         gm["clamp_fired"] = clamp_g
         mm["budget_rings"] = budget
         gm["budget_rings"] = budget
+        mm.update(allocation_bit_stats(ch_m, stats))
+        gm.update(allocation_bit_stats(ch_g, stats))
+        if args.unified_7proj:
+            mm["oproj_head_histogram"] = oproj_per_head_histogram(
+                ch_m, stats, head_dim=head_dim, metric="deltaD")
+            gm["oproj_head_histogram"] = oproj_per_head_histogram(
+                ch_g, stats, head_dim=head_dim, metric="var")
         results["measured"][f"{r}"] = mm
         results["global_var"][f"{r}"] = gm
         jacc[f"{r}"] = jaccard_and_khigh(ch_m, ch_g, stats)
@@ -355,18 +466,31 @@ def main():
         print(f"r={r}: measured all_alloc non_contig="
               f"{aa['non_contig_layers']}/{aa['total_layers']} "
               f"({(aa['non_contig_rate'] or 0)*100:.1f}%) "
+              f"bits={mm['avg_linear_bits']:.3f} "
               f"down_fp8_rings={dp['fp8_rings']} | jaccard={jacc[f'{r}']['jaccard']:.4f}",
               flush=True)
 
     # raw per-layer stats for reproducibility
-    stats_raw = {n: dict(short=short_name(n), layer=layer_idx(n),
-                         nr=st["nr"], d=st["d"], ntok=st["ntok"],
-                         deltaD=[float(x) for x in st["deltaD"]],
-                         ring_var=[float(x) for x in st["ring_var"]])
-                 for n, st in stats.items()}
+    stats_raw = {}
+    for n, st in stats.items():
+        entry = dict(short=short_name(n), layer=layer_idx(n),
+                     nr=st["nr"], d=st["d"],
+                     out_features=int(st.get("out_features", st["d"])),
+                     ntok=st["ntok"],
+                     deltaD=[float(x) for x in st["deltaD"]],
+                     ring_var=[float(x) for x in st["ring_var"]])
+        if "sub_deltaD" in st:
+            entry["head_block"] = int(st.get("head_block", args.head_block))
+            entry["sub_deltaD"] = [float(x) for x in st["sub_deltaD"]]
+            entry["sub_var"] = [float(x) for x in st["sub_var"]]
+            entry["macro_subs_deltaD"] = [list(g) for g in st["macro_subs_deltaD"]]
+            entry["macro_subs_var"] = [list(g) for g in st["macro_subs_var"]]
+        stats_raw[n] = entry
 
     out = dict(
         meta=dict(model=model_name, short=short, ring_size=b,
+                  unified_7proj=args.unified_7proj, head_block=args.head_block,
+                  head_dim=head_dim,
                   total_rings=total_rings, n_alloc_units=n_alloc_units,
                   budgets=budgets, r_list=r_list,
                   basis=os.path.basename(config["paths"]["basis"]),
@@ -381,8 +505,13 @@ def main():
                            PROMIX_ACT_MSE_STEPS_UP=os.environ.get("PROMIX_ACT_MSE_STEPS_UP"))),
         spearman=spear, results=results, jaccard=jacc, stats=stats_raw)
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    out_path = os.path.join(args.out_dir, f"{short}_b{b}.json")
+    if args.out:
+        out_path = args.out
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    else:
+        os.makedirs(args.out_dir, exist_ok=True)
+        suffix = "_7proj" if args.unified_7proj else ""
+        out_path = os.path.join(args.out_dir, f"{short}_b{b}{suffix}.json")
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
     print(f"WROTE {out_path}", flush=True)
