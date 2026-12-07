@@ -210,14 +210,13 @@ def load_had_pack():
 
 
 def load_naive_baseline():
-    """ATC27 Exp7 Part B: stock-CUTLASS naive two-launch baseline ext
-    (naive_cutlass_baseline_ext). Two 100%-official SM120 block-scaled GEMMs —
-    NVFP4 (example 79a) for the low slice + MXFP8xMXFP8 (example 79c builder
-    config, both operands mx_float8_t) with the official epilogue residual-add
-    (beta=1, source=Y_low) for the high slice + reduction. Only loaded when
-    PROMIX_NAIVE_TWO_LAUNCH=1 (the Table-5 Row-1 measured baseline); default
-    OFF returns None so production never builds/uses it."""
-    if os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") != "1":
+    """ATC27 Exp7 Part B SECONDARY cross-check ext (naive_cutlass_baseline_ext):
+    stock-CUTLASS two-launch (79a NVFP4 + 79c-config MXFP8xMXFP8 with epilogue
+    residual-add). The Table-5 Row-1 MAIN baseline uses torch._scaled_mm_v2
+    instead (see MixedQuantLinear._forward_naive_two_launch, matching motivation
+    §3.3 Fig5); this CUTLASS ext is retained default-OFF as a cross-check /
+    pure-fusion-ablation companion. Built only when PROMIX_NAIVE_CUTLASS=1."""
+    if os.environ.get("PROMIX_NAIVE_CUTLASS", "0") != "1":
         return None
     return _load_ext("naive_base", "naive_cutlass_baseline_ext.cu")
 

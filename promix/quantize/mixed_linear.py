@@ -492,6 +492,10 @@ class MixedQuantLinear(nn.Module):
         # vllm-perf r5: cached zero bias for the cast-fold epilogue (the ext
         # would otherwise torch.zeros per call for bias-less layers).
         self._zb = None
+        # ATC27 Exp7 Part B: prebuild the torch._scaled_mm_v2 naive baseline
+        # weight-scale operands once (only when the env route is active).
+        if self._naive_two_launch:
+            self._build_naive_operands(packed)
 
     def _bias_or_zero(self, dev):
         if self.bias is not None:
@@ -765,52 +769,79 @@ class MixedQuantLinear(nn.Module):
             D = D + self.bias.to(D.dtype)
         return D
 
+    def _build_naive_operands(self, packed):
+        """ATC27 Exp7 Part B: prebuild the torch._scaled_mm_v2 SWIZZLE_32_4_4
+        weight scale operands ONCE (load time) from the stashed NATURAL weight
+        scales. Data operands (float4_e2m1fn_x2 / float8_e4m3fn views of the
+        already-packed weight bytes) are rebuilt per-forward (metadata-only, no
+        copy). Env-off layers never call this => zero footprint."""
+        from promix.quantize.torch_native_fp4 import to_blocked
+        sl = getattr(packed, "W_lo_scale_nat", None)
+        assert sl is not None, (
+            "naive two-launch: missing natural NVFP4 weight scale "
+            "(PROMIX_NAIVE_TWO_LAUNCH must be set before packing/load)")
+        # swizzled E4M3 NVFP4 weight scale (same VALUES the fused kernel uses).
+        self.register_buffer("_nb_sB_lo",
+                             to_blocked(sl.view(torch.float8_e4m3fn)).contiguous())
+        if self.is_pure_nvfp4:
+            self._nb_sB_hi = None
+        else:
+            sh = getattr(packed, "W_hi_scale_nat", None)
+            assert sh is not None, "naive two-launch: missing natural MXFP8 weight scale"
+            # swizzled E8M0 MXFP8 weight scale (byte exp+127 == float8_e8m0fnu).
+            self.register_buffer("_nb_sB_hi",
+                                 to_blocked(sh.view(torch.float8_e8m0fnu)).contiguous())
+
     def _forward_naive_two_launch(self, x2d, in_shape, M):
-        """ATC27 Exp7 Part B measured 'naive two-launch' baseline (Table 5
-        Row 1). 100%-STOCK CUTLASS: two official SM120 block-scaled GEMMs, no
-        fused accumulator.
+        """ATC27 Exp7 Part B measured 'naive two-launch' baseline (Table 5 Row 1).
 
-          Launch 1: CUTLASS example-79a NVFP4 GEMM over K_low      -> Y_low [M,N]
-          Launch 2: CUTLASS builder MXFP8xMXFP8 GEMM over K_high WITH the
-                    official LinearCombination epilogue residual-add
-                    (beta=1.0, source=Y_low): D = g*acc_mx + 1.0*Y_low.
+        Table-5 Row-1 naive = torch._scaled_mm_v2 two-launch (NVFP4 BlockWise1x16
+        over K_low + REAL MXFP8 BlockWise1x32 over K_high) + explicit lo+hi add,
+        the SAME GEMM implementation as motivation §3.3 Fig5
+        (promix/eval/gemm_h2h_torchfp4.py / docs/rd_buildup_data/h2h_naive.json).
+        Fig5's mix2 fed UNIT e8m0 high scales (timing only); here the high slice
+        gets REAL block-32 e8m0 scales (via weight_pack.quantize_mxfp8_spec) so
+        the output is numerically faithful — same GEMM op, correct scale values.
 
-        The "+ reduction" of the two-GEMM baseline is carried by CUTLASS's own
-        epilogue (CUTLASS ships no standalone 2-tensor add device kernel; the
-        epilogue residual-add is the sanctioned, strongest, fully-official
-        form). Both GEMMs consume the SAME prepacked operands + interleaved SFs
-        the fused path uses (identical Sm1xxBlkScaledConfig atom), so the
-        quantized values are bit-identical to the fused kernel's inputs.
+        PyTorch-official torch._scaled_mm_v2 (cuBLASLt) is the strongest, most
+        reviewer-robust naive baseline. Our fused kernel and the stock-CUTLASS
+        cross-check ext (naive_cutlass_baseline_ext) stay default-OFF.
 
-        Branches ONLY on static self.is_pure_nvfp4 / self.K_high -> CUDA-graph +
-        torch.compile safe (runs inside the opaque promix_linear op).
+        Branches ONLY on static self.is_pure_nvfp4 -> CUDA-graph / torch.compile
+        safe (runs inside the opaque promix_linear op). g_w (per-tensor global)
+        is applied as Y = g_w*(lo+hi), mirroring the fused epilogue alpha.
 
-        NOTE: our own single_mxfp8_gemm_prepacked (forked-glue single-phase) is
-        intentionally NOT used here — it stays in the tree, default-OFF, for a
-        future pure-fusion ablation row. The Table-5 Row-1 baseline must be
-        stock CUTLASS so it cannot be accused of being a hobbled baseline."""
-        assert self._qpfm is None, "naive two-launch requires PROMIX_QPFM=0"
-        assert self._nb is not None, \
-            "naive two-launch requires the stock-CUTLASS baseline ext " \
-            "(PROMIX_NAIVE_TWO_LAUNCH=1 so load_naive_baseline() built it)"
-        # (1) unfused activation prep: TWO independent pack launches (qpf path).
-        A_lo, pSFA_lo, A_hi, pSFA_hi = self._pack_activation(x2d)
+        Activation uses quant_nvfp4_ref (round-nearest E4M3 block scale) vs the
+        fused path's qpf (round-up); the resulting ~1e-4 cosine gap is the honest
+        cost of the independent naive quantizer and is well within the PPL gate."""
+        from promix.quantize.torch_native_fp4 import (
+            quant_nvfp4_ref, to_blocked, native_fp4_mm, native_mxfp8_mm)
+        from promix.quantize.weight_pack import quantize_mxfp8_spec
+        xf = x2d.float()
 
-        if self.is_pure_nvfp4:                          # K_high==0: ONE NVFP4 GEMM
-            Y = self._nb.baseline_nvfp4_gemm(           # stock 79a, beta=0
-                A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
-                M, self.N, self.K_low_pad, self.g_w)    # bf16 [M,N], g in alpha
-        else:                                           # mixed: TWO stock GEMMs
-            # Launch 1: stock CUTLASS NVFP4 low slice (g via epilogue alpha)
-            Y_lo = self._nb.baseline_nvfp4_gemm(
-                A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
-                M, self.N, self.K_low_pad, self.g_w)    # bf16 [M,N]
-            # Launch 2: stock CUTLASS MXFP8 high slice + official epilogue
-            # residual-add of Y_lo (beta=1): Y = g*acc_mx + Y_lo
-            Y = self._nb.baseline_mxfp8_gemm_residual(
-                A_hi, pSFA_hi, self.W_hi_bytes, self.physSFB_hi, Y_lo,
-                M, self.N, self.K_high_pad, self.g_w)   # bf16 [M,N]
-        D = Y.to(self.out_dtype)                        # bf16 -> fp16 (Row-2 numerics class)
+        # --- low slice: NVFP4 (BlockWise1x16), §3.3 Fig5 code ---
+        x_lo = xf[:, :self.K_low].contiguous()
+        Ap_lo, Asc_lo, _ = quant_nvfp4_ref(x_lo)
+        Alo = Ap_lo.view(torch.float4_e2m1fn_x2)
+        sA_lo = to_blocked(Asc_lo).to(torch.float8_e4m3fn)
+        Blo = self.W_lo_packed[:, :self.K_low // 2].contiguous().view(torch.float4_e2m1fn_x2)
+        lo = native_fp4_mm(Alo, Blo.t(), sA_lo, self._nb_sB_lo)   # bf16 [M,N]
+
+        if self.is_pure_nvfp4:
+            Y = lo
+        else:
+            # --- high slice: REAL MXFP8 (BlockWise1x32, e8m0) ---
+            x_hi = xf[:, self.K_low:].contiguous()
+            bytes_hi, sf_hi, _ = quantize_mxfp8_spec(x_hi)         # e4m3 bytes, e8m0 sf
+            Ahi = bytes_hi.view(torch.float8_e4m3fn)
+            sA_hi = to_blocked(sf_hi.view(torch.float8_e8m0fnu))
+            Bhi = self.W_hi_bytes[:, :self.K_high].contiguous().view(torch.float8_e4m3fn)
+            hi = native_mxfp8_mm(Ahi, Bhi.t(), sA_hi, self._nb_sB_hi)  # bf16 [M,N]
+            Y = lo + hi                                            # explicit add (reduction)
+
+        if self.g_w != 1.0:
+            Y = Y * self.g_w                                       # per-tensor global
+        D = Y.to(self.out_dtype)                                   # -> fp16 (Row-2 numerics class)
         if self.bias is not None:
             D = D + self.bias.to(D.dtype)
         return D.reshape(*in_shape[:-1], self.N)

@@ -251,9 +251,9 @@ class PromixLinearMethod(LinearMethodBase):
         # toolchain can't build them (routes silently stay on castfold).
         cd_fk = load_fk_smallk()
         cd_fk_spg = load_fk_spg()
-        # ATC27 Exp7 Part B: stock-CUTLASS naive two-launch baseline (Table 5
-        # Row 1). None unless PROMIX_NAIVE_TWO_LAUNCH=1 (default OFF => never
-        # built/used in production).
+        # ATC27 Exp7 Part B: SECONDARY stock-CUTLASS cross-check ext. None unless
+        # PROMIX_NAIVE_CUTLASS=1 (default OFF). The Row-1 main naive baseline uses
+        # torch._scaled_mm_v2 (see MixedQuantLinear._forward_naive_two_launch).
         nb = load_naive_baseline()
         vrq = None
         if self.kind in ("qkv_proj", "gate_up_proj") and not self.reordered:
@@ -290,6 +290,15 @@ class PromixLinearMethod(LinearMethodBase):
             physSFB_lo=physSFB_lo,
             W_hi_bytes=W_hi, physSFB_hi=physSFB_hi,
             W_deq=None, bias=None, g_w=g)
+        # ATC27 Exp7 Part B: stash NATURAL per-block weight scales so the mql can
+        # build torch._scaled_mm_v2 SWIZZLE_32_4_4 operands for the Table-5 Row-1
+        # naive baseline. Gated on PROMIX_NAIVE_TWO_LAUNCH (independent of the
+        # secondary CUTLASS cross-check ext nb), and BEFORE weight_*_scale are
+        # deleted below. Zero footprint when OFF.
+        if os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") == "1":
+            packed.W_lo_scale_nat = layer.weight_lo_scale.data.contiguous()
+            packed.W_hi_scale_nat = (layer.weight_hi_scale.data.contiguous()
+                                     if K_high > 0 else None)
         # vllm-perf r1: decode-GEMV buffers, derived at load time (no exporter /
         # checkpoint change). The GEMV streams the SAME packed code bytes the
         # fused GEMM uses (checkpoint weight_lo_packed == nv.pack_fp4 == the

@@ -32,17 +32,16 @@ KERN = os.path.join(REPO, "kernels", "mixed_gemm_sm120")
 sys.path.insert(0, REPO); sys.path.insert(0, KERN)
 os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0a")
 
-from torch._C import _ScalingType as ST, _SwizzleType as SW  # noqa: E402
 from promix.eval.full_network_realkernel import load_kernels, HIGH_FRACTION  # noqa: E402
 from promix.quantize.weight_pack import split_k  # noqa: E402
 from promix.quantize.mixed_linear import MixedQuantLinear  # noqa: E402
+# Shared torch-native _scaled_mm_v2 helpers (SAME code used by the Table-5 Row-1
+# naive baseline in MixedQuantLinear, extracted to keep Fig5/Table5 identical).
+from promix.quantize.torch_native_fp4 import (  # noqa: E402
+    to_blocked, quant_nvfp4_ref, native_fp4_mm, native_mxfp8_mm, E2M1_LUT16)
 import nvfp4_gemm as nvmod  # noqa: E402
 
 DEV = "cuda"
-
-E2M1_VALS = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=DEV)
-E2M1_MIDS = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=DEV)
-E2M1_LUT16 = torch.cat([E2M1_VALS, -E2M1_VALS])  # code 0..15 -> value
 
 
 # (name, N, K) — vLLM GEMM decomposition (qkv/gate_up merged), same as rd-largem.
@@ -61,58 +60,6 @@ MODELS = {
     "3B": dict(H=3072, I=8192, nheads=24, nkv=8),
     "8B": dict(H=4096, I=14336, nheads=32, nkv=8),
 }
-
-
-def ceil_div(a, b):
-    return (a + b - 1) // b
-
-
-def to_blocked(m):
-    """cuBLASLt SWIZZLE_32_4_4 block-scale layout (pytorch test-suite recipe)."""
-    rows, cols = m.shape
-    nrb, ncb = ceil_div(rows, 128), ceil_div(cols, 4)
-    pr, pc = nrb * 128, ncb * 4
-    if (rows, cols) != (pr, pc):
-        p = torch.zeros(pr, pc, dtype=m.dtype, device=m.device)
-        p[:rows, :cols] = m
-        m = p
-    blocks = m.view(nrb, 128, ncb, 4).permute(0, 2, 1, 3)
-    return blocks.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16).flatten()
-
-
-def quant_nvfp4_ref(x):
-    """Reference NVFP4 quantizer: per-1x16-block e4m3 scale + e2m1 codes.
-    Returns packed bytes (R, C/2) uint8, scales fp32 (R, C/16) (post-e4m3-rounding),
-    and the dequantized fp32 tensor."""
-    R, C = x.shape
-    xb = x.view(R, C // 16, 16)
-    amax = xb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-    scale = (amax / 6.0).to(torch.float8_e4m3fn).float()
-    v = xb / scale
-    sign = v.sign()
-    idx = torch.bucketize(v.abs().clamp(max=6.0), E2M1_MIDS)
-    q = E2M1_VALS[idx] * sign
-    codes = idx.to(torch.uint8) + (sign < 0).to(torch.uint8) * 8
-    codes = codes.view(R, C)
-    packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
-    deq = (q * scale).view(R, C)
-    return packed, scale.view(R, C // 16), deq
-
-
-def native_fp4_mm(Afp4, Bfp4_t, sA, sB):
-    return torch._scaled_mm_v2(
-        Afp4, Bfp4_t,
-        [sA], [ST.BlockWise1x16], [SW.SWIZZLE_32_4_4],
-        [sB], [ST.BlockWise1x16], [SW.SWIZZLE_32_4_4],
-        None, torch.bfloat16)
-
-
-def native_mxfp8_mm(A8, B8_t, sA, sB):
-    return torch._scaled_mm_v2(
-        A8, B8_t,
-        [sA], [ST.BlockWise1x32], [SW.SWIZZLE_32_4_4],
-        [sB], [ST.BlockWise1x32], [SW.SWIZZLE_32_4_4],
-        None, torch.bfloat16)
 
 
 def native_fp4_validate():

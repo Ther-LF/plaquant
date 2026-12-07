@@ -173,6 +173,12 @@ class PackedWeight:
     S_lo_dec: torch.Tensor = None  # (N, K_low/16) float32, NVFP4 block scale
     W_hi_dec: torch.Tensor = None  # (N, K_high) uint8, FP8 E4M3 bytes
     S_hi_dec: torch.Tensor = None  # (N, K_high/32) float32, MXFP8 block scale
+    # ATC27 Exp7 Part B: NATURAL (non-interleaved) per-block weight scales kept
+    # only when PROMIX_NAIVE_TWO_LAUNCH=1, so MixedQuantLinear can build the
+    # torch._scaled_mm_v2 SWIZZLE_32_4_4 weight operands for the Table-5 Row-1
+    # naive baseline. None in production (env off).
+    W_lo_scale_nat: torch.Tensor = None  # (N, K_low/16) uint8 E4M3 (NVFP4 weight SF)
+    W_hi_scale_nat: torch.Tensor = None  # (N, K_high/32) uint8 E8M0 (MXFP8 weight SF)
 
 
 def klow_pad_enabled():
@@ -361,6 +367,13 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
     W_lo_dec = (cl[:, :, 0] | (cl[:, :, 1] << 4)).to(torch.uint8).contiguous()
     S_lo_dec = (SFB_lo.view(torch.float8_e4m3fn).float() * g).contiguous()
 
+    # ATC27 Exp7 Part B: stash NATURAL per-block weight scales only when the
+    # naive-two-launch baseline is enabled (zero production footprint otherwise).
+    import os as _os
+    _nb = _os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") == "1"
+    W_lo_scale_nat = SFB_lo.contiguous() if _nb else None
+    W_hi_scale_nat = (SFB_hi.contiguous() if (_nb and K_high > 0) else None)
+
     return PackedWeight(
         N=N, K=K, K_low=K_low, K_high=K_high, K_low_pad=K_low_pad,
         K_high_pad=K_high_pad,
@@ -372,6 +385,7 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
         bias=None if bias is None else bias.detach().to(dev).contiguous(),
         g_w=g,
         W_lo_dec=W_lo_dec, S_lo_dec=S_lo_dec, W_hi_dec=W_hi_dec, S_hi_dec=S_hi_dec,
+        W_lo_scale_nat=W_lo_scale_nat, W_hi_scale_nat=W_hi_scale_nat,
     )
 
 
