@@ -38,7 +38,7 @@ def test_plugin_register_weights_allows_klow_zero():
         "weight_two_level": True,
         "out_dtype": "float16",
     })
-    m = PromixLinearMethod(cfg, prefix="model.layers.0.self_attn.o_proj")
+    m = PromixLinearMethod(cfg, key="layers.0.self_attn.o_proj")
     layer = torch.nn.Module()
     m.create_weights(
         layer,
