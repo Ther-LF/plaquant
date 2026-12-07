@@ -172,11 +172,17 @@ def pack_all_targets(model, nv, mx, cd, high_fraction=0.125, verbose=True,
     packed = {}
     for name, short, wrapper in iter_target_wrappers(model):
         W = wrapper.module.weight.data
+        if not W.is_cuda and torch.cuda.is_available():
+            W = W.cuda()
         K = W.shape[1]
         K_low, K_high = _khigh_for(wrapper, K, high_fraction)
         bias = getattr(wrapper.module, "bias", None)
-        bias = None if bias is None else bias.data
+        bias = None if bias is None else bias.data.to(W.device)
         nv_scale, mx_scale, g_scale = _frozen_scales_for(name, quantizers)
+        nv_scale = (None if (K_low == 0 or nv_scale is None or nv_scale.numel() == 0)
+                    else nv_scale.to(W.device))
+        mx_scale = (None if (K_high == 0 or mx_scale is None or mx_scale.numel() == 0)
+                    else mx_scale.to(W.device))
         if nv_scale is not None or mx_scale is not None:
             nfrozen += 1
         pk = pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=bias,

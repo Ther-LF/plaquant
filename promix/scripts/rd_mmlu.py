@@ -297,6 +297,8 @@ def main():
             nv, mx, cd, qpf = load_kernels()
             packed = fn.pack_all_targets(model, nv, mx, cd, verbose=False)
             fn.wire_real_kernel(model, packed, nv, mx, cd, qpf=qpf)
+            del packed
+            model.to(DEV)
             cleanup_memory()
             print(f"[{args.point}] real_kernel wired ({time.time()-t_rk:.1f}s)", flush=True)
     save()
