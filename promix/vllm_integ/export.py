@@ -346,6 +346,9 @@ def main():
     # keep the legacy dense/prepare_ptq_model path byte-identical.
     ap.add_argument("--substrate", choices=["dense", "ring"], default="dense")
     ap.add_argument("--ring_size", type=int, default=512)
+    ap.add_argument("--unified_7proj", action="store_true",
+                    help="unified 7-proj ring_r2 + o_proj global pool (unclamped, atomic siblings)")
+    ap.add_argument("--head_block", type=int, default=32)
     ap.add_argument("--alloc", choices=["config", "measured"], default="config",
                     help="config = legacy uniform high_fraction split; "
                          "measured = global measured-deltaD ring allocation")
@@ -388,86 +391,85 @@ def main():
     print("Loading kernels (JIT may take minutes)...", flush=True)
     nv, mx, cd, qpf = load_kernels()
 
-    if args.substrate == "ring" or args.alloc == "measured":
-        # acctune build path: ring-R1 substrate + global measured-deltaD ring
-        # allocation via the proven rd_validity machinery (the same build that
-        # produced the docs/rd_accuracy_tuning.md anchors). GPTQ always runs
-        # inside rv.build_eval.
-        # rd-densesweep: the sweep budget drives ONLY the measured ring
-        # allocation (mirrors rd_acctune --budget_frac). The config
-        # high_fraction must stay at the proven 1/8 protocol here: it shapes
-        # the substrate/uniform splits of the NON-alloc Linears (o_proj is
-        # excluded from ring allocation), whose per-head split is only
-        # block-aligned at 1/8 — a raw swept fraction crashes the build
-        # (non-16/32-aligned K_low) or silently changes the protocol.
+    if args.substrate == "ring" or args.alloc == "measured" or args.unified_7proj:
         config["quantize"]["high_fraction"] = 0.125
         HIGH_FRACTION = 0.125
         sys.path.insert(0, os.path.join(REPO, "promix", "scripts"))
         import rd_validity as rv
-        ring_r1 = args.substrate == "ring"
+        ring_r1 = (args.substrate == "ring") or args.unified_7proj
         chosen = None
-        if args.alloc == "measured":
+        oproj_orders = None
+        if args.alloc == "measured" or args.unified_7proj:
             tok0 = transformers.AutoTokenizer.from_pretrained(config["model"]["name"])
             calib = get_wikitext2(nsamples=args.calib_samples,
                                   seed=config["calibration"].get("seed", 0),
                                   seqlen=2048, tokenizer=tok0, eval_mode=False)
             cmodel = rv.build_base(config, r1_off=False, ring_r1=ring_r1,
-                                   ring_size=args.ring_size)
+                                   ring_size=args.ring_size,
+                                   ring_r2=args.unified_7proj,
+                                   head_block=args.head_block,
+                                   alloc_oproj=args.unified_7proj)
             cmodel.to(DEV)
             stats = rv.collect_stats(cmodel, calib,
                                      max_tokens=args.collect_tokens,
-                                     ring=args.ring_size)
+                                     ring=args.ring_size,
+                                     alloc_oproj=args.unified_7proj,
+                                     head_block=args.head_block)
             del cmodel
             cleanup_memory()
             total_rings = sum(stats[n]["nr"] for n in stats)
-            budget = int(round(budget_frac * total_rings))
-            chosen = rv.clamp_chosen(
-                rv.measured_alloc(stats, budget, total_rings), stats)
-            # vLLM fused-GEMM constraint: members of a merged group (q/k/v,
-            # gate/up) share ONE activation K split. The global deltaD
-            # allocation can give them different ring counts at some budgets
-            # (export used to die on "mixed K splits"). Unify each group to
-            # the member max (top-up the short members by their own deltaD
-            # order; capped at nr-1 to keep >=1 NVFP4 ring). Fake-quant build
-            # below uses the SAME unified chosen, so served == evaluated.
-            import re as _re
-            groups = {}
-            for nm in chosen:
-                m = _re.search(r"layers\.(\d+)\..*\.(q|k|v|gate|up)_proj", nm)
-                if m:
-                    gid = (m.group(1), "qkv" if m.group(2) in ("q", "k", "v") else "gateup")
-                    groups.setdefault(gid, []).append(nm)
-            bumped = 0
-            for gid, members in groups.items():
-                if len(members) < 2:
-                    continue
-                tgt = max(len(chosen[nm]) for nm in members)
-                tgt = min(tgt, min(stats[nm]["nr"] for nm in members) - 1)
-                for nm in members:
-                    need = tgt - len(chosen[nm])
-                    if need <= 0:
-                        if len(chosen[nm]) > tgt:  # cap overshoot (nr-1 clamp)
-                            dd = stats[nm]["deltaD"]
-                            keep = sorted(chosen[nm], key=lambda r: -float(dd[r]))[:tgt]
-                            bumped += len(chosen[nm]) - tgt
-                            chosen[nm] = set(keep)
+            if args.unified_7proj:
+                chosen, oproj_orders = rv.measured_alloc_7proj(stats, budget_frac)
+                nsel = sum(len(v) for v in chosen.values())
+                print(f"ALLOC[unified_7proj] total_rings={total_rings} sel={nsel} "
+                      f"(frac={nsel/total_rings:.4f})", flush=True)
+            else:
+                budget = int(round(budget_frac * total_rings))
+                chosen = rv.clamp_chosen(
+                    rv.measured_alloc(stats, budget, total_rings), stats)
+                import re as _re
+                groups = {}
+                for nm in chosen:
+                    m = _re.search(r"layers\.(\d+)\..*\.(q|k|v|gate|up)_proj", nm)
+                    if m:
+                        gid = (m.group(1), "qkv" if m.group(2) in ("q", "k", "v") else "gateup")
+                        groups.setdefault(gid, []).append(nm)
+                bumped = 0
+                for gid, members in groups.items():
+                    if len(members) < 2:
                         continue
-                    dd = stats[nm]["deltaD"]
-                    rest = sorted((r for r in range(stats[nm]["nr"])
-                                   if r not in chosen[nm]),
-                                  key=lambda r: -float(dd[r]))
-                    chosen[nm] |= set(rest[:need])
-                    bumped += need
-            nsel = sum(len(v) for v in chosen.values())
-            print(f"ALLOC total_rings={total_rings} sel={nsel} "
-                  f"(frac={nsel/total_rings:.4f}, fused-unify moved {bumped} rings)",
-                  flush=True)
+                    tgt = max(len(chosen[nm]) for nm in members)
+                    tgt = min(tgt, min(stats[nm]["nr"] for nm in members) - 1)
+                    for nm in members:
+                        need = tgt - len(chosen[nm])
+                        if need <= 0:
+                            if len(chosen[nm]) > tgt:
+                                dd = stats[nm]["deltaD"]
+                                keep = sorted(chosen[nm], key=lambda r: -float(dd[r]))[:tgt]
+                                bumped += len(chosen[nm]) - tgt
+                                chosen[nm] = set(keep)
+                            continue
+                        dd = stats[nm]["deltaD"]
+                        rest = sorted((r for r in range(stats[nm]["nr"])
+                                       if r not in chosen[nm]),
+                                      key=lambda r: -float(dd[r]))
+                        chosen[nm] |= set(rest[:need])
+                        bumped += need
+                nsel = sum(len(v) for v in chosen.values())
+                print(f"ALLOC total_rings={total_rings} sel={nsel} "
+                      f"(frac={nsel/total_rings:.4f}, fused-unify moved {bumped} rings)",
+                      flush=True)
         model = rv.build_eval(config, r1_off=False, chosen=chosen,
-                              ring_r1=ring_r1, ring_size=args.ring_size)
+                              ring_r1=ring_r1, ring_size=args.ring_size,
+                              ring_r2=args.unified_7proj,
+                              head_block=args.head_block,
+                              alloc_oproj=args.unified_7proj,
+                              oproj_orders=oproj_orders)
     else:
         model = prepare_ptq_model(config, DEV, run_gptq=args.gptq)
     provenance = {
         "substrate": args.substrate, "ring_size": args.ring_size,
+        "unified_7proj": args.unified_7proj, "head_block": args.head_block,
         "alloc": args.alloc, "budget_frac": budget_frac,
         "gptq_nsamples": config["calibration"].get("nsamples"),
         "percdamp": config["quantize"].get("percdamp"),

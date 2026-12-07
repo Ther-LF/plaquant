@@ -129,10 +129,13 @@ def eval_c4_ppl(model, config, eval_seed=None):
 
 def build_newrecipe(config, args):
     """ring512 + measured-MSE (+ GPTQ/percdamp knobs from the caller; act/weight
-    MSE knobs from process env) — the rd_acctune build path, verbatim."""
+    MSE knobs from process env) — supports both legacy 6-proj and --unified_7proj."""
     S = args.ring_size
     ring_r1 = args.substrate == "ring"
+    unified = bool(getattr(args, "unified_7proj", False))
+    hb = int(getattr(args, "head_block", 32))
     chosen = None
+    oproj_orders = None
     if args.alloc in ("measured", "global_var", "var_uniform"):
         tok = transformers.AutoTokenizer.from_pretrained(
             config["model"]["name"])
@@ -140,31 +143,44 @@ def build_newrecipe(config, args):
                               seed=config["calibration"].get("seed", 0),
                               seqlen=2048, tokenizer=tok, eval_mode=False)
         cmodel = rv.build_base(config, r1_off=False, ring_r1=ring_r1,
-                               ring_size=S)
+                               ring_size=S, ring_r2=unified,
+                               head_block=hb, alloc_oproj=unified)
         cmodel.to(DEV)
         stats = rv.collect_stats(cmodel, calib,
-                                 max_tokens=args.collect_tokens, ring=S)
+                                 max_tokens=args.collect_tokens, ring=S,
+                                 alloc_oproj=unified, head_block=hb)
         del cmodel
         cleanup_memory()
         total_rings = sum(stats[n]["nr"] for n in stats)
-        budget = int(round(args.budget_frac * total_rings))
-        # ATC27 Exp6: same frozen base/stats, vary ONLY the allocator.
-        if args.alloc == "measured":
-            chosen = rv.measured_alloc(stats, budget, total_rings)
-        elif args.alloc == "global_var":
-            chosen = rv.clamp_chosen(
-                rv.global_var_alloc(stats, budget, total_rings), stats)
-        else:  # var_uniform = per-layer fixed-fraction (spec "Uniform")
-            chosen = rv.clamp_chosen(
-                rv.uniform_alloc(stats, args.budget_frac), stats)
+        if unified:
+            if args.alloc == "measured":
+                chosen, oproj_orders = rv.measured_alloc_7proj(stats, args.budget_frac)
+            elif args.alloc == "global_var":
+                chosen, oproj_orders = rv.global_var_alloc_7proj(stats, args.budget_frac)
+            else:
+                chosen, oproj_orders = rv.uniform_alloc_7proj(stats, args.budget_frac)
+        else:
+            budget = int(round(args.budget_frac * total_rings))
+            if args.alloc == "measured":
+                chosen = rv.measured_alloc(stats, budget, total_rings)
+            elif args.alloc == "global_var":
+                chosen = rv.clamp_chosen(
+                    rv.global_var_alloc(stats, budget, total_rings), stats)
+            else:
+                chosen = rv.clamp_chosen(
+                    rv.uniform_alloc(stats, args.budget_frac), stats)
         nsel = sum(len(v) for v in chosen.values())
-        print(f"ALLOC[{args.alloc}] total_rings={total_rings} sel={nsel} "
-              f"(frac={nsel/total_rings:.4f})", flush=True)
+        print(f"ALLOC[{args.alloc},unified={unified}] total_rings={total_rings} "
+              f"sel={nsel} (frac={nsel/total_rings:.4f})", flush=True)
     model = rv.build_eval(config, r1_off=False, chosen=chosen,
-                          ring_r1=ring_r1, ring_size=S)
-    frac, hi, tot = rv.avg_fp8_fraction(model)
-    print(f"BUILT avg_fp8={frac:.4f} ({hi}/{tot} ch)", flush=True)
-    return model, frac
+                          ring_r1=ring_r1, ring_size=S,
+                          ring_r2=unified, head_block=hb,
+                          alloc_oproj=unified, oproj_orders=oproj_orders)
+    st = rv.avg_fp8_stats(model)
+    print(f"BUILT avg_fp8_ch={st['avg_fp8_ch']:.4f} "
+          f"avg_fp8_param={st['avg_fp8_param']:.4f} "
+          f"avg_linear_bits={st['avg_linear_bits']:.4f}", flush=True)
+    return model, st
 
 
 def main():
@@ -173,6 +189,10 @@ def main():
     ap.add_argument("--point", required=True)
     ap.add_argument("--substrate", choices=["dense", "ring"], default="ring")
     ap.add_argument("--ring_size", type=int, default=512)
+    ap.add_argument("--unified_7proj", action="store_true",
+                    help="unified 7-projection ring_r2 + o_proj global pool (unclamped)")
+    ap.add_argument("--head_block", type=int, default=32,
+                    help="per-head Hadamard block size b_h for unified_7proj")
     ap.add_argument("--alloc", default="measured",
                     choices=["measured", "global_var", "var_uniform",
                              "uniform", "none"],
@@ -218,7 +238,8 @@ def main():
 
     meta = dict(point=args.point, model=config["model"]["name"],
                 substrate=args.substrate, ring_size=args.ring_size,
-                alloc=args.alloc,
+                unified_7proj=args.unified_7proj, head_block=args.head_block,
+                alloc=args.alloc, budget_frac=args.budget_frac,
                 gptq_nsamples=config["calibration"].get("nsamples", 128),
                 percdamp=config["quantize"].get("percdamp", 0.01),
                 act_mse_steps=qu.ACT_MSE_STEPS,
@@ -241,8 +262,11 @@ def main():
         model = rm.build_bf16(config)
         print(f"[bf16] built ({time.time()-t0:.0f}s)", flush=True)
     else:
-        model, frac = build_newrecipe(config, args)
-        results["avg_fp8"] = frac
+        model, fp8_st = build_newrecipe(config, args)
+        results["avg_fp8"] = fp8_st["avg_fp8_ch"]
+        results["avg_fp8_ch"] = fp8_st["avg_fp8_ch"]
+        results["avg_fp8_param"] = fp8_st["avg_fp8_param"]
+        results["avg_linear_bits"] = fp8_st["avg_linear_bits"]
         print(f"[{args.point}] built ({time.time()-t0:.0f}s)", flush=True)
     save()
 
@@ -267,8 +291,11 @@ def main():
     if args.mmlu:
         t0 = time.time()
         results["mmlu_5shot"] = eval_mmlu(model, tok, bs, limit=args.limit)
+        ns = results["mmlu_5shot"].get("n_samples_total", 0)
+        if args.limit is None:
+            assert ns == 14042, f"Full MMLU gate failed: n_samples_total={ns} != 14042"
         print(f"MMLU acc={results['mmlu_5shot']['groups'].get('mmlu')} "
-              f"({time.time()-t0:.0f}s)", flush=True)
+              f"n={ns} ({time.time()-t0:.0f}s)", flush=True)
         save()
 
     if args.zeroshot:

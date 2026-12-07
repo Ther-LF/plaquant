@@ -28,15 +28,6 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "promix", "scripts"))
 
-import transformers
-
-from promix.utils import DEV, cleanup_memory
-from promix.eval import ptq as ptqmod
-from promix.eval.data import get_wikitext2
-
-import rd_validity as rv
-import rd_ron
-
 PCA_PROJS = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")
 R_LIST_FULL = [0.05, 0.10, 0.125, 0.20, 0.30, 0.50, 0.75]
 
@@ -131,17 +122,28 @@ def agg(vals):
 # ---------------------------------------------------------------------------
 # Contiguity metrics for one allocation {name: set(fp8 ring idx)}.
 # ---------------------------------------------------------------------------
-def contiguity_metrics(chosen, stats):
-    groups = {"pca_projs": PCA_PROJS, "down_proj": ("down_proj",),
-              "all_alloc": PCA_PROJS + ("down_proj",)}
+def contiguity_metrics(chosen, stats, oproj_orders=None):
+    has_oproj = any(short_name(n) == "o_proj" for n in stats)
+    groups = {
+        "pca_projs": PCA_PROJS,
+        "down_proj": ("down_proj",),
+        "all_alloc": PCA_PROJS + (("o_proj",) if has_oproj else ()) + ("down_proj",),
+    }
+    if has_oproj:
+        groups["o_proj"] = ("o_proj",)
     per_layer = {}
     for name, S in chosen.items():
         nr = stats[name]["nr"]
         k = len(S)
+        if oproj_orders is not None and name in oproj_orders:
+            ord_t = oproj_orders[name]
+            zg = bool(torch.equal(ord_t.cpu(), torch.arange(ord_t.numel(), dtype=ord_t.dtype)))
+        else:
+            zg = is_zero_gather(S, nr)
         per_layer[name] = dict(
             short=short_name(name), layer=layer_idx(name), nr=nr, k=k,
             k_high=k * (stats[name]["d"] // nr),
-            zero_gather=is_zero_gather(S, nr),
+            zero_gather=zg,
             mixed=(0 < k < nr), tail=is_tail_block(S, nr),
             num_segments=num_segments(S), rings=sorted(S))
 
@@ -200,6 +202,45 @@ def spearman_metrics(stats):
                 n_units=n_units)
 
 
+def jaccard_overlap(ch_a, ch_b):
+    """Global Jaccard overlap over all (layer_name, ring_idx) pairs."""
+    keys = set(ch_a) | set(ch_b)
+    inter = sum(len(ch_a.get(k, set()) & ch_b.get(k, set())) for k in keys)
+    union = sum(len(ch_a.get(k, set()) | ch_b.get(k, set())) for k in keys)
+    return inter / union if union else 1.0
+
+
+def analyze_allocation_contiguity(stats, chosen, oproj_orders=None):
+    """Structured summary of dual-denominator zero-gather rates and PCA rank alignment."""
+    cm = contiguity_metrics(chosen, stats, oproj_orders=oproj_orders)
+    sp = spearman_metrics(stats)
+    out = {}
+    for gname in ("pca_projs", "o_proj", "down_proj", "all_alloc"):
+        if gname not in cm:
+            continue
+        g = cm[gname]
+        out[gname] = {
+            "all_layers": {
+                "zero_gather": g["zero_gather_all"],
+                "total": g["total_layers"],
+                "zero_gather_rate": g["zg_rate_all"],
+            },
+            "mixed_only": {
+                "zero_gather": g["zero_gather_mixed"],
+                "total": g["mixed_layers"],
+                "zero_gather_rate": g["zg_rate_mixed"],
+            },
+            "fp8_rings": g["fp8_rings"],
+        }
+    out["rank_alignment"] = {
+        "spearman_deltaD_idx_mean": sp["rho_idx"]["mean"],
+        "spearman_deltaD_var_mean": sp["rho_var"]["mean"],
+        "top1_tail_hit_rate": sp["top1_tail_hit"],
+        "top2_tail_hit_rate": sp["top2_tail_hit"],
+    }
+    return out
+
+
 def jaccard_and_khigh(ch_m, ch_g, stats):
     inter = union = 0
     khigh_agree = total = 0
@@ -216,9 +257,19 @@ def jaccard_and_khigh(ch_m, ch_g, stats):
 
 
 def main():
+    import transformers
+    from promix.utils import DEV, cleanup_memory
+    from promix.eval import ptq as ptqmod
+    from promix.eval.data import get_wikitext2
+    import rd_validity as rv
+    import rd_ron
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--ring_size", type=int, default=512)
+    ap.add_argument("--unified_7proj", action="store_true",
+                    help="use unified 7-proj ring_r2 + o_proj macro-grouping (unclamped)")
+    ap.add_argument("--head_block", type=int, default=32)
     ap.add_argument("--collect_tokens", type=int, default=4096)
     ap.add_argument("--calib_samples", type=int, default=16)
     ap.add_argument("--rs", type=str, default=None,
@@ -245,18 +296,21 @@ def main():
     transformers.set_seed(config["calibration"].get("seed", 0))
     model_name = config["model"]["name"]
     short = os.path.basename(model_name.rstrip("/"))
-    print(f"START exp8 model={model_name} b={b} rs={r_list} "
-          f"basis={os.path.basename(config['paths']['basis'])}", flush=True)
+    print(f"START exp8 model={model_name} b={b} unified_7proj={args.unified_7proj} "
+          f"rs={r_list} basis={os.path.basename(config['paths']['basis'])}", flush=True)
 
     # --- single forward: build_base(ring_r1=True) + collect_stats -----------
     tok = transformers.AutoTokenizer.from_pretrained(model_name)
     calib = get_wikitext2(nsamples=args.calib_samples,
                           seed=config["calibration"].get("seed", 0),
                           seqlen=2048, tokenizer=tok, eval_mode=False)
-    cmodel = rv.build_base(config, r1_off=False, ring_r1=True, ring_size=b)
+    cmodel = rv.build_base(config, r1_off=False, ring_r1=True, ring_size=b,
+                           ring_r2=args.unified_7proj, head_block=args.head_block,
+                           alloc_oproj=args.unified_7proj)
     cmodel.to(DEV)
     stats = rv.collect_stats(cmodel, calib, max_tokens=args.collect_tokens,
-                             ring=b)
+                             ring=b, alloc_oproj=args.unified_7proj,
+                             head_block=args.head_block)
     del cmodel
     cleanup_memory()
 
@@ -274,15 +328,20 @@ def main():
     for r in r_list:
         budget = int(round(r * total_rings))
         budgets[f"{r}"] = budget
-        # shipped: measured unclamped; global_var clamped (rd_mmlu.build_newrecipe)
-        ch_m = rv.measured_alloc(stats, budget, total_rings)
-        clamp_m = any(len(ch_m[n]) >= stats[n]["nr"] for n in ch_m)
-        ch_g_raw = rv.global_var_alloc(stats, budget, total_rings)
-        clamp_g = any(len(ch_g_raw[n]) >= stats[n]["nr"] for n in ch_g_raw)
-        ch_g = rv.clamp_chosen(ch_g_raw, stats)
+        if args.unified_7proj:
+            ch_m, ord_m = rv.measured_alloc_7proj(stats, r)
+            ch_g, ord_g = rv.global_var_alloc_7proj(stats, r)
+            clamp_m = clamp_g = False
+        else:
+            ch_m = rv.measured_alloc(stats, budget, total_rings)
+            clamp_m = any(len(ch_m[n]) >= stats[n]["nr"] for n in ch_m)
+            ch_g_raw = rv.global_var_alloc(stats, budget, total_rings)
+            clamp_g = any(len(ch_g_raw[n]) >= stats[n]["nr"] for n in ch_g_raw)
+            ch_g = rv.clamp_chosen(ch_g_raw, stats)
+            ord_m = ord_g = None
 
-        mm = contiguity_metrics(ch_m, stats)
-        gm = contiguity_metrics(ch_g, stats)
+        mm = contiguity_metrics(ch_m, stats, oproj_orders=ord_m)
+        gm = contiguity_metrics(ch_g, stats, oproj_orders=ord_g)
         mm["clamp_fired"] = clamp_m
         gm["clamp_fired"] = clamp_g
         mm["budget_rings"] = budget
