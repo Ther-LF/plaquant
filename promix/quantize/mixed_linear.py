@@ -795,42 +795,48 @@ class MixedQuantLinear(nn.Module):
     def _forward_naive_two_launch(self, x2d, in_shape, M):
         """ATC27 Exp7 Part B measured 'naive two-launch' baseline (Table 5 Row 1).
 
-        Table-5 Row-1 naive = torch._scaled_mm_v2 two-launch (NVFP4 BlockWise1x16
-        over K_low + REAL MXFP8 BlockWise1x32 over K_high) + explicit lo+hi add,
-        the SAME GEMM implementation as motivation §3.3 Fig5
-        (promix/eval/gemm_h2h_torchfp4.py / docs/rd_buildup_data/h2h_naive.json).
-        Fig5's mix2 fed UNIT e8m0 high scales (timing only); here the high slice
-        gets REAL block-32 e8m0 scales (via weight_pack.quantize_mxfp8_spec) so
-        the output is numerically faithful — same GEMM op, correct scale values.
+        Row-1 naive = act-MSE quantization (VALUE-IDENTICAL to the Row-5 fused
+        model — same activation act-MSE scale search, same weight codes+scale)
+        + torch._scaled_mm_v2 two-launch (NVFP4 BlockWise1x16 over K_low + REAL
+        MXFP8 BlockWise1x32 over K_high, SWIZZLE_32_4_4) + explicit lo+hi add.
+        The GEMM implementation is the SAME as motivation §3.3 Fig5
+        (promix/quantize/torch_native_fp4.native_fp4_mm/native_mxfp8_mm); only the
+        quantizer is swapped from Fig5's plain RTN to act-MSE so Row-1 and Row-5
+        are one model (PPL gate ~0, isolating purely two-launch-vs-fused).
+
+        Value-identical quantization:
+          * activation NVFP4 (low): quant_nvfp4_actmse -> SAME act-MSE scale the
+            fused qpf producer uses (quant_utils.act_block_scale_nvfp4_blocks).
+          * activation MXFP8 (high): quantize_mxfp8_spec -> round-UP pow2 e8m0,
+            which is exactly the fused producer's scale (MXFP8 has no act-MSE).
+          * weights: self.W_lo_packed / W_hi_bytes codes + the stashed NATURAL
+            scales (self._nb_sB_lo / _nb_sB_hi) are the SAME values the fused
+            kernel consumes — only re-laid-out to SWIZZLE_32_4_4 via to_blocked.
 
         PyTorch-official torch._scaled_mm_v2 (cuBLASLt) is the strongest, most
         reviewer-robust naive baseline. Our fused kernel and the stock-CUTLASS
         cross-check ext (naive_cutlass_baseline_ext) stay default-OFF.
 
         Branches ONLY on static self.is_pure_nvfp4 -> CUDA-graph / torch.compile
-        safe (runs inside the opaque promix_linear op). g_w (per-tensor global)
-        is applied as Y = g_w*(lo+hi), mirroring the fused epilogue alpha.
-
-        Activation uses quant_nvfp4_ref (round-nearest E4M3 block scale) vs the
-        fused path's qpf (round-up); the resulting ~1e-4 cosine gap is the honest
-        cost of the independent naive quantizer and is well within the PPL gate."""
+        safe. g_w (per-tensor global) applied as Y = g_w*(lo+hi) (fused epilogue
+        alpha)."""
         from promix.quantize.torch_native_fp4 import (
-            quant_nvfp4_ref, to_blocked, native_fp4_mm, native_mxfp8_mm)
+            quant_nvfp4_actmse, to_blocked, native_fp4_mm, native_mxfp8_mm)
         from promix.quantize.weight_pack import quantize_mxfp8_spec
         xf = x2d.float()
 
-        # --- low slice: NVFP4 (BlockWise1x16), §3.3 Fig5 code ---
+        # --- low slice: NVFP4 (BlockWise1x16), act-MSE (same scale as fused) ---
         x_lo = xf[:, :self.K_low].contiguous()
-        Ap_lo, Asc_lo, _ = quant_nvfp4_ref(x_lo)
-        Alo = Ap_lo.view(torch.float4_e2m1fn_x2)
-        sA_lo = to_blocked(Asc_lo).to(torch.float8_e4m3fn)
+        packed_lo, sf_lo = quant_nvfp4_actmse(x_lo)
+        Alo = packed_lo.view(torch.float4_e2m1fn_x2)
+        sA_lo = to_blocked(sf_lo.view(torch.float8_e4m3fn))
         Blo = self.W_lo_packed[:, :self.K_low // 2].contiguous().view(torch.float4_e2m1fn_x2)
         lo = native_fp4_mm(Alo, Blo.t(), sA_lo, self._nb_sB_lo)   # bf16 [M,N]
 
         if self.is_pure_nvfp4:
             Y = lo
         else:
-            # --- high slice: REAL MXFP8 (BlockWise1x32, e8m0) ---
+            # --- high slice: REAL MXFP8 (BlockWise1x32, e8m0; same as fused) ---
             x_hi = xf[:, self.K_low:].contiguous()
             bytes_hi, sf_hi, _ = quantize_mxfp8_spec(x_hi)         # e4m3 bytes, e8m0 sf
             Ahi = bytes_hi.view(torch.float8_e4m3fn)

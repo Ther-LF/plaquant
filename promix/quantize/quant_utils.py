@@ -1113,6 +1113,38 @@ def fake_quantize_mxfp8(
     return deq.view(*prefix, k).to(orig_dtype)
 
 
+def act_block_scale_nvfp4_blocks(x_blk):
+    """Per-block NVFP4 activation scale (E4M3 grid value, shape (..., nb, 1)).
+
+    The SINGLE source of the NVFP4 activation block scale: plain round-UP to the
+    E4M3 grid, then (when ACT_MSE_SCALE_SEARCH) the per-block argmin-MSE search
+    over {base, N lower E4M3 steps} (+ optional STEPS_UP higher steps). This is
+    the twin of the CUDA qpf producer's search, so feeding it to
+    quantize_nvfp4_spec(frozen_scale=...) yields codes+SF value-identical to the
+    fused path. Used by fake_quantize_nvfp4 AND the Row-1 naive baseline so both
+    quantize the activation with the EXACT same scale (ATC27 Exp7 Part B)."""
+    fp8_e4m3_values = torch.tensor(_FP8_E4M3_POS, device=x_blk.device, dtype=torch.float32)
+    block_max = x_blk.abs().amax(dim=-1, keepdim=True)
+    ideal_scale = (block_max / FP4_E2M1_MAX).clamp_min(2.0 ** -9)
+    base_scale = _ceil_to_value(ideal_scale, fp8_e4m3_values)
+    if not ACT_MSE_SCALE_SEARCH:
+        return base_scale
+    fp4_values_pos = torch.tensor(FP4_E2M1_POS, device=x_blk.device, dtype=torch.float32)
+    cur = base_scale
+    cands = [cur]
+    for _ in range(ACT_MSE_STEPS):
+        cur = _next_lower_grid(cur, fp8_e4m3_values)
+        cands.append(cur)
+    if ACT_MSE_STEPS_UP > 0:
+        cur = base_scale
+        for _ in range(ACT_MSE_STEPS_UP):
+            cur = _next_higher_grid(cur, fp8_e4m3_values)
+            cands.append(cur)
+    if ACT_MSE_FAST:
+        return _mse_best_scale_act_fast(x_blk, cands)
+    return _mse_best_scale(x_blk, cands, FP4_E2M1_MAX, fp4_values_pos)
+
+
 def fake_quantize_nvfp4(
     x: torch.Tensor,
     block_size: int = 16,
@@ -1142,35 +1174,9 @@ def fake_quantize_nvfp4(
     num_blocks = k // block_size
     x_blk = x.view(*prefix, num_blocks, block_size)
 
-    # Block scale: max abs / FP4_E2M1_MAX, round UP to nearest FP8 E4M3 representable
-    block_max = x_blk.abs().amax(dim=-1, keepdim=True)
-    ideal_scale = (block_max / FP4_E2M1_MAX).clamp_min(2.0 ** -9)
-    fp8_e4m3_values = torch.tensor(_FP8_E4M3_POS, device=x.device, dtype=torch.float32)
-    base_scale = _ceil_to_value(ideal_scale, fp8_e4m3_values)
+    # Block scale: act-MSE (or plain round-UP) e4m3 per-block scale.
+    block_scale = act_block_scale_nvfp4_blocks(x_blk)
     fp4_values_pos = torch.tensor(FP4_E2M1_POS, device=x.device, dtype=torch.float32)
-
-    if ACT_MSE_SCALE_SEARCH:
-        # Win 1: per-block argmin-MSE over {base, N lower E4M3 steps}. round-4
-        # makes this CHEAP (ACT_MSE_FAST, default): reciprocal-multiply +
-        # branchless nearest, the twin of the CUDA producer's fast search. Set
-        # PROMIX_ACT_MSE_FAST=0 to reproduce the round-3 true-division anchor.
-        cur = base_scale
-        cands = [cur]
-        for _ in range(ACT_MSE_STEPS):
-            cur = _next_lower_grid(cur, fp8_e4m3_values)
-            cands.append(cur)
-        if ACT_MSE_STEPS_UP > 0:
-            # lever-4 widening: N higher E4M3 steps above the clip-free base.
-            cur = base_scale
-            for _ in range(ACT_MSE_STEPS_UP):
-                cur = _next_higher_grid(cur, fp8_e4m3_values)
-                cands.append(cur)
-        if ACT_MSE_FAST:
-            block_scale = _mse_best_scale_act_fast(x_blk, cands)
-        else:
-            block_scale = _mse_best_scale(x_blk, cands, FP4_E2M1_MAX, fp4_values_pos)
-    else:
-        block_scale = base_scale
 
     # Element: round to nearest FP4 E2M1 representable value
     x_scaled = x_blk / block_scale

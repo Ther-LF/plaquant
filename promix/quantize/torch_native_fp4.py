@@ -70,3 +70,26 @@ def native_mxfp8_mm(A8, B8_t, sA, sB):
         [sA], [ST.BlockWise1x32], [SW.SWIZZLE_32_4_4],
         [sB], [ST.BlockWise1x32], [SW.SWIZZLE_32_4_4],
         None, torch.bfloat16)
+
+
+def quant_nvfp4_actmse(x):
+    """act-MSE NVFP4 quantizer — returns (packed bytes (R, C/2) uint8, sf (R, C/16)
+    uint8 E4M3). Uses the SAME per-block act-MSE scale search as the fused qpf
+    producer (quant_utils.act_block_scale_nvfp4_blocks + weight_pack.quantize_nvfp4_spec),
+    so the activation codes+scale are VALUE-IDENTICAL to the fused Row-5 path.
+
+    This is the quantizer the ATC27 Table-5 Row-1 naive baseline uses (so Row-1
+    and Row-5 are the same model, isolating only the two-launch-vs-fused GEMM).
+    Fig5 (gemm_h2h_torchfp4.py) keeps the plain-RTN quant_nvfp4_ref above — the
+    quantizer values do not affect its latency measurement. Lazily imports the
+    (pure-torch) quant_utils / weight_pack so this module stays import-light for
+    callers that only need the RTN path."""
+    from promix.quantize.quant_utils import act_block_scale_nvfp4_blocks
+    from promix.quantize.weight_pack import quantize_nvfp4_spec
+    R, C = x.shape
+    xf = x.float()
+    scale = act_block_scale_nvfp4_blocks(xf.view(R, C // 16, 16)).reshape(R, C // 16)
+    codes, sf, _ = quantize_nvfp4_spec(xf, frozen_scale=scale)
+    packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+    return packed, sf
+
