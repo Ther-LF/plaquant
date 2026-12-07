@@ -53,32 +53,39 @@ from promix.quantize.quant_utils import add_actquant, find_qlayers, ActQuantWrap
 from promix.quantize.kv_quant import setup_k_quant
 from promix.quantize.adaptive import (
     ring_mse, ring_deltaD, allocate_by_budget, masks_to_khigh, derive_khigh,
+    build_oproj_macro_groups, allocate_by_budget_atomic,
+    build_oproj_column_order, compute_avg_fp8_stats,
 )
 
 RING = 64
-# Units that get REALLOCATED across A/B/C. o_proj is deliberately excluded and
-# held at uniform 1/8 (see module docstring).
+# Legacy 6-projection pool (o_proj excluded and held at uniform 1/8).
 ALLOC = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "down_proj")
+# Unified 7-projection pool (all Transformer linear projections, incl. o_proj).
+ALLOC_7PROJ = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
 
-def _is_alloc_target(name):
+def _is_alloc_target(name, alloc_oproj=False):
     short = name.split(".")[-1]
-    return ".layers." in name and short in ALLOC
+    targets = ALLOC_7PROJ if alloc_oproj else ALLOC
+    return ".layers." in name and short in targets
 
 
 # ---------------------------------------------------------------------------
 # Model build (mirrors round11_sensitivity.build_model up to GPTQ, R1-off).
 # ---------------------------------------------------------------------------
-def build_base(config, r1_off, ring_r1=False, ring_size=64):
+def build_base(config, r1_off, ring_r1=False, ring_size=64,
+               ring_r2=False, head_block=32, alloc_oproj=False):
     model = load_model(config["model"]["name"], dtype=torch.float16)
     fuse_layer_norms(model)
     fuse_basis_to_model(model, basis_path=config["paths"]["basis"],
                         rotation_path=config["paths"]["rotation"],
                         high_fraction=0.125, low_fraction=0.0,
                         identity_main_rotation=r1_off, ring_r1=ring_r1,
-                        ring_size=ring_size)
-    rearrange_columns(model, high_fraction=0.125, low_fraction=0.0,
-                      o_proj_pca=config["quantize"].get("o_proj_pca", "per_head"))
+                        ring_size=ring_size, ring_r2=ring_r2,
+                        head_block=head_block)
+    if not alloc_oproj:
+        rearrange_columns(model, high_fraction=0.125, low_fraction=0.0,
+                          o_proj_pca=config["quantize"].get("o_proj_pca", "per_head"))
     cleanup_memory()
     add_actquant(model)
     ptqmod.setup_down_proj_hadamard(model)
@@ -93,12 +100,16 @@ def build_base(config, r1_off, ring_r1=False, ring_size=64):
 # weights give the clean rotated calibration activation the allocation reads.
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def collect_stats(model, calib, max_tokens=4096, ring=RING):
+def collect_stats(model, calib, max_tokens=4096, ring=RING,
+                  alloc_oproj=False, head_block=32):
     qlayers = find_qlayers(model, layers=[ActQuantWrapper])
     acc = {}
     handles = []
 
-    def make_hook(name):
+    def make_hook(name, out_features):
+        is_oproj = alloc_oproj and name.split(".")[-1] == "o_proj"
+        blk = head_block if is_oproj else ring
+
         def hook(_module, inp):
             x = inp[0]
             if x.dim() == 3:
@@ -107,9 +118,11 @@ def collect_stats(model, calib, max_tokens=4096, ring=RING):
             st = acc.get(name)
             d = x.shape[1]
             if st is None:
-                nr = d // ring
-                st = dict(n=0, e4=torch.zeros(nr), e8=torch.zeros(nr),
-                          csum=torch.zeros(d), csq=torch.zeros(d), d=d, nr=nr)
+                nb = d // blk
+                st = dict(n=0, e4=torch.zeros(nb), e8=torch.zeros(nb),
+                          csum=torch.zeros(d), csq=torch.zeros(d), d=d,
+                          nb=nb, blk=blk, nr=d // ring, is_oproj=is_oproj,
+                          out_features=out_features)
                 acc[name] = st
             if st["n"] >= max_tokens:
                 return
@@ -117,8 +130,8 @@ def collect_stats(model, calib, max_tokens=4096, ring=RING):
             x = x[:take]
             q4 = qu.fake_quantize_nvfp4(x)
             q8 = qu.fake_quantize_mxfp8(x)
-            e4 = (x - q4).pow(2).reshape(take, st["nr"], ring).sum(dim=(0, 2))
-            e8 = (x - q8).pow(2).reshape(take, st["nr"], ring).sum(dim=(0, 2))
+            e4 = (x - q4).pow(2).reshape(take, st["nb"], blk).sum(dim=(0, 2))
+            e8 = (x - q8).pow(2).reshape(take, st["nb"], blk).sum(dim=(0, 2))
             st["e4"] += e4.cpu()
             st["e8"] += e8.cpu()
             st["csum"] += x.sum(0).cpu()
@@ -127,15 +140,16 @@ def collect_stats(model, calib, max_tokens=4096, ring=RING):
         return hook
 
     for name, w in qlayers.items():
-        if _is_alloc_target(name):
-            handles.append(w.module.register_forward_pre_hook(make_hook(name)))
+        if _is_alloc_target(name, alloc_oproj=alloc_oproj):
+            out_f = int(w.module.weight.shape[0])
+            handles.append(w.module.register_forward_pre_hook(make_hook(name, out_f)))
 
     model.eval()
     for batch in calib:
         ids = batch[0].to(DEV)
         model(ids)
         if all(acc.get(n, {"n": 0})["n"] >= max_tokens
-               for n, w in qlayers.items() if _is_alloc_target(n)):
+               for n, w in qlayers.items() if _is_alloc_target(n, alloc_oproj=alloc_oproj)):
             break
     for h in handles:
         h.remove()
@@ -143,14 +157,29 @@ def collect_stats(model, calib, max_tokens=4096, ring=RING):
     stats = {}
     for name, st in acc.items():
         n = max(st["n"], 1)
-        mse4 = st["e4"] / (n * ring)          # per-ring MSE, NVFP4
-        mse8 = st["e8"] / (n * ring)          # per-ring MSE, MXFP8
-        deltaD = (mse4 - mse8)                # upgrade benefit per ring
+        blk = st["blk"]
+        mse4 = st["e4"] / (n * blk)
+        mse8 = st["e8"] / (n * blk)
+        dd_raw = mse4 - mse8
         mean = st["csum"] / n
-        var = (st["csq"] / n - mean.pow(2)).clamp_min(0)   # per-channel variance
-        ring_var = var.reshape(st["nr"], ring).mean(dim=1)  # per-ring variance
-        stats[name] = dict(deltaD=deltaD, ring_var=ring_var, nr=st["nr"],
-                           d=st["d"], ntok=st["n"])
+        var = (st["csq"] / n - mean.pow(2)).clamp_min(0)
+        if st["is_oproj"]:
+            sub_var = var.reshape(st["nb"], blk).mean(dim=1)
+            macro_dd, macro_subs_dd = build_oproj_macro_groups(dd_raw, ring, head_block=blk)
+            macro_var, macro_subs_var = build_oproj_macro_groups(sub_var, ring, head_block=blk)
+            stats[name] = dict(
+                deltaD=macro_dd, ring_var=macro_var,
+                sub_deltaD=dd_raw, sub_var=sub_var,
+                macro_subs_deltaD=macro_subs_dd, macro_subs_var=macro_subs_var,
+                head_block=blk, nr=st["nr"], d=st["d"],
+                out_features=st["out_features"], ntok=st["n"],
+            )
+        else:
+            ring_var = var.reshape(st["nr"], ring).mean(dim=1)
+            stats[name] = dict(
+                deltaD=dd_raw, ring_var=ring_var, nr=st["nr"], d=st["d"],
+                out_features=st["out_features"], ntok=st["n"],
+            )
     return stats
 
 
@@ -236,6 +265,42 @@ def uniform_alloc(stats, budget_frac, metric="ring_var"):
     return chosen
 
 
+def _build_oproj_orders_from_chosen(stats, chosen, macro_key):
+    oproj_orders = {}
+    for name, st in stats.items():
+        if name.split(".")[-1] != "o_proj" or macro_key not in st:
+            continue
+        oproj_orders[name] = build_oproj_column_order(
+            st[macro_key], chosen.get(name, set()), st["head_block"], st["d"]
+        )
+    return oproj_orders
+
+
+def measured_alloc_7proj(stats, budget_frac):
+    """Unified 7-proj unclamped global deltaD allocation with atomic siblings."""
+    names = list(stats)
+    scores = [stats[n]["deltaD"] for n in names]
+    masks = allocate_by_budget_atomic(scores, names, target_mean_fp8=budget_frac)
+    chosen = {n: set(torch.nonzero(m).flatten().tolist()) for n, m in zip(names, masks)}
+    return chosen, _build_oproj_orders_from_chosen(stats, chosen, "macro_subs_deltaD")
+
+
+def global_var_alloc_7proj(stats, budget_frac):
+    """Unified 7-proj unclamped global ring_var allocation with atomic siblings."""
+    names = list(stats)
+    scores = [stats[n]["ring_var"] for n in names]
+    masks = allocate_by_budget_atomic(scores, names, target_mean_fp8=budget_frac)
+    chosen = {n: set(torch.nonzero(m).flatten().tolist()) for n, m in zip(names, masks)}
+    return chosen, _build_oproj_orders_from_chosen(stats, chosen, "macro_subs_var")
+
+
+def uniform_alloc_7proj(stats, budget_frac, metric="ring_var"):
+    """Unified 7-proj unclamped per-layer fixed-fraction allocation."""
+    chosen = uniform_alloc(stats, budget_frac, metric=metric)
+    macro_key = "macro_subs_deltaD" if metric == "deltaD" else "macro_subs_var"
+    return chosen, _build_oproj_orders_from_chosen(stats, chosen, macro_key)
+
+
 def clamp_chosen(chosen, stats):
     """rd-densesweep: keep >=1 NVFP4 (low) ring per Linear so K_low is never 0.
     A fully-FP8 Linear crashes the two-level NVFP4 weight quantizer (empty
@@ -260,27 +325,33 @@ def clamp_chosen(chosen, stats):
 # Apply an allocation to a freshly-built base model (reorder + weight-permute +
 # GPTQ-edriven tag + activation override), run GPTQ, configure, KV, return model.
 # ---------------------------------------------------------------------------
-def build_eval(config, r1_off, chosen, ring_r1=False, ring_size=64):
+def build_eval(config, r1_off, chosen, ring_r1=False, ring_size=64,
+               ring_r2=False, head_block=32, alloc_oproj=False, oproj_orders=None):
     """chosen = None -> uniform shipped path. Else {name: set(fp8 ring idx)}."""
-    model = build_base(config, r1_off, ring_r1=ring_r1, ring_size=ring_size)
+    model = build_base(config, r1_off, ring_r1=ring_r1, ring_size=ring_size,
+                       ring_r2=ring_r2, head_block=head_block, alloc_oproj=alloc_oproj)
 
     override = {}
     if chosen is not None:
         for name, w in find_qlayers(model, layers=[ActQuantWrapper]).items():
-            if not _is_alloc_target(name):
+            if not _is_alloc_target(name, alloc_oproj=alloc_oproj):
                 continue
             S = chosen.get(name, set())
             nr = w.module.weight.shape[1] // ring_size
-            non_s = [r for r in range(nr) if r not in S]
-            s_lst = [r for r in range(nr) if r in S]
-            ring_order = non_s + s_lst
-            order = torch.cat([torch.arange(r * ring_size, (r + 1) * ring_size)
-                               for r in ring_order]).to(w.module.weight.device)
+            if oproj_orders is not None and name in oproj_orders:
+                order = oproj_orders[name].to(w.module.weight.device)
+                kh = len(S) * ring_size
+            else:
+                non_s = [r for r in range(nr) if r not in S]
+                s_lst = [r for r in range(nr) if r in S]
+                ring_order = non_s + s_lst
+                order = torch.cat([torch.arange(r * ring_size, (r + 1) * ring_size)
+                                   for r in ring_order]).to(w.module.weight.device)
+                kh = len(s_lst) * ring_size
             W = w.module.weight.data
             w.module.weight.data = W[:, order].contiguous()
             w._column_order = order
             w.reorder_before_quant = True
-            kh = len(s_lst) * ring_size
             w.module._edriven_khigh = int(kh)
             override[name] = int(kh)
         model._rd_khigh_override = override
@@ -294,25 +365,37 @@ def build_eval(config, r1_off, chosen, ring_r1=False, ring_size=64):
 
     ptqmod.configure_quantizers(model, config)
     setup_k_quant(model, config, basis_path=config["paths"]["basis"],
-                  rotation_path=config["paths"]["rotation"])
+                  rotation_path=config["paths"]["rotation"],
+                  ring_r2=ring_r2, head_block=head_block)
     return model
+
+
+def avg_fp8_stats(model):
+    """Realized channel- and parameter-weighted FP8 stats over all 7 target Linears."""
+    info = []
+    for name, w in find_qlayers(model, layers=[ActQuantWrapper]).items():
+        short = name.split(".")[-1]
+        if ".layers." not in name or short not in ALLOC_7PROJ:
+            continue
+        q = w.quantizer
+        if not isinstance(getattr(q, "bits", None), str):
+            continue
+        N, K = int(w.module.weight.shape[0]), int(w.module.weight.shape[1])
+        info.append((name, N, K, int(q.high_bits_length)))
+    return compute_avg_fp8_stats(info)
+
+
+def avg_fp8_param_fraction(model):
+    """Realized parameter/FLOPs-weighted FP8 fraction over all 7 target Linears."""
+    st = avg_fp8_stats(model)
+    return st["avg_fp8_param"], st["hi_params"], st["tot_params"]
 
 
 def avg_fp8_fraction(model):
     """Realized mean FP8 fraction = total FP8 activation channels / total
     channels over ALL 7 target Linears (reads the configured quantizers)."""
-    tot_hi = tot = 0
-    for name, w in find_qlayers(model, layers=[ActQuantWrapper]).items():
-        short = name.split(".")[-1]
-        if ".layers." not in name or short not in (ALLOC + ("o_proj",)):
-            continue
-        q = w.quantizer
-        if not isinstance(getattr(q, "bits", None), str):
-            continue
-        K = w.module.weight.shape[1]
-        tot_hi += int(q.high_bits_length)
-        tot += K
-    return tot_hi / max(tot, 1), tot_hi, tot
+    st = avg_fp8_stats(model)
+    return st["avg_fp8_ch"], st["hi_ch"], st["tot_ch"]
 
 
 def eval_ppl(model, config):

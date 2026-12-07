@@ -195,6 +195,154 @@ def masks_to_khigh(masks, ring_size):
     return [int(m.sum()) * ring_size for m in masks]
 
 
+def build_oproj_macro_groups(sub_scores, ring_size, head_block=32):
+    """Rank per-head o_proj sub-blocks descending and pack into ``ring_size`` macro-groups.
+
+    Args:
+        sub_scores: 1D tensor of length ``K_in // head_block`` (e.g. mean per-channel
+            deltaD or variance for each 32-channel head sub-block).
+        ring_size: Global allocation macro-group width (e.g. 512, or 32..512 in b-sweep).
+        head_block: Per-head Hadamard block width ``b_h`` (default 32).
+
+    Returns:
+        (macro_scores[G], macro_subblocks[G][ring_size // head_block]) where
+        ``macro_scores[g]`` is the mean sub-block score of macro-group ``g`` and
+        ``macro_subblocks[g]`` lists the original sub-block indices in macro-group ``g``.
+    """
+    if head_block <= 0 or ring_size <= 0 or ring_size % head_block != 0:
+        raise ValueError(
+            f"ring_size ({ring_size}) must be a positive multiple of head_block ({head_block})"
+        )
+    sub = torch.as_tensor(sub_scores, dtype=torch.float64).flatten()
+    subs_per_macro = ring_size // head_block
+    if sub.numel() % subs_per_macro != 0:
+        raise ValueError(
+            f"num sub-blocks ({sub.numel()}) not divisible by subs_per_macro ({subs_per_macro})"
+        )
+    order = torch.argsort(sub, descending=True, stable=True).tolist()
+    macro_subblocks = [
+        order[i : i + subs_per_macro] for i in range(0, len(order), subs_per_macro)
+    ]
+    macro_scores = torch.tensor(
+        [float(sub[g].mean()) for g in macro_subblocks], dtype=torch.float64
+    )
+    return macro_scores, macro_subblocks
+
+
+def _sibling_family_key(name):
+    """Group merged vLLM siblings (q/k/v and gate/up) so atomic selection keeps them identical."""
+    short = name.split(".")[-1]
+    prefix = name.rsplit(".", 1)[0] if "." in name else ""
+    if short in ("q_proj", "k_proj", "v_proj"):
+        return (prefix, "qkv")
+    if short in ("gate_proj", "up_proj"):
+        return (prefix, "gate_up")
+    return (prefix, short)
+
+
+def allocate_by_budget_atomic(scores_per_layer, names, target_mean_fp8):
+    """Unclamped global single-threshold allocation with atomic merged-sibling selection.
+
+    Guarantees q/k/v siblings share identical masks and gate/up siblings share identical
+    masks even when the global cutoff falls mid-tie, while leaving o_proj and down_proj
+    independent. Exact 0% at target<=0 and exact 100% at target>=1.
+    """
+    if len(scores_per_layer) != len(names):
+        raise ValueError("scores_per_layer and names must have equal length")
+    scores_t = [torch.as_tensor(s, dtype=torch.float64).flatten() for s in scores_per_layer]
+    masks = [torch.zeros(s.numel(), dtype=torch.bool) for s in scores_t]
+    total_rings = sum(s.numel() for s in scores_t)
+    if target_mean_fp8 <= 0.0 or total_rings == 0:
+        return masks
+    if target_mean_fp8 >= 1.0:
+        return [torch.ones(s.numel(), dtype=torch.bool) for s in scores_t]
+
+    families = {}
+    for li, name in enumerate(names):
+        families.setdefault(_sibling_family_key(name), []).append(li)
+
+    items = []  # (mean_score, family_key, ri, member_indices)
+    for fkey, members in families.items():
+        nr = scores_t[members[0]].numel()
+        for li in members[1:]:
+            if scores_t[li].numel() != nr:
+                raise ValueError(f"Sibling family {fkey} has mismatched ring counts")
+        for ri in range(nr):
+            mscore = sum(float(scores_t[li][ri]) for li in members) / len(members)
+            items.append((mscore, fkey, ri, members))
+
+    items.sort(key=lambda t: (-t[0], t[1], t[2]))
+    target_rings = int(round(float(target_mean_fp8) * total_rings))
+    selected = 0
+    for _, _, ri, members in items:
+        fsize = len(members)
+        if selected >= target_rings:
+            break
+        if selected + fsize <= target_rings or abs((selected + fsize) - target_rings) < abs(selected - target_rings):
+            for li in members:
+                masks[li][ri] = True
+            selected += fsize
+        else:
+            break
+    return masks
+
+
+def build_oproj_column_order(macro_subblocks, selected_macros, head_block, K):
+    """Build contiguous [K_low | K_high] column permutation for o_proj from selected macro-groups.
+
+    Sub-blocks within NVFP4 [0:K_low] and MXFP8 [K_low:K] are sorted in ascending original
+    column order so memory locality is maximized and r=0 / r=1 collapse to exact identity.
+    """
+    sel = set(selected_macros)
+    lo_subs = sorted(
+        s for mi, grp in enumerate(macro_subblocks) if mi not in sel for s in grp
+    )
+    hi_subs = sorted(
+        s for mi, grp in enumerate(macro_subblocks) if mi in sel for s in grp
+    )
+    chunks = [
+        torch.arange(s * head_block, (s + 1) * head_block, dtype=torch.long)
+        for s in (lo_subs + hi_subs)
+    ]
+    order = torch.cat(chunks) if chunks else torch.empty(0, dtype=torch.long)
+    if order.numel() != K:
+        raise ValueError(f"build_oproj_column_order length {order.numel()} != K={K}")
+    return order
+
+
+def compute_avg_fp8_stats(layers_info):
+    """Compute both channel-weighted and parameter/FLOPs-weighted FP8 fractions and bits.
+
+    Args:
+        layers_info: iterable of ``(name, out_features, in_features, k_high)``.
+
+    Returns:
+        dict with ``avg_fp8_ch``, ``avg_fp8_param``, ``avg_linear_bits`` (parameter-weighted:
+        ``4.50 + 3.75 * avg_fp8_param``), plus raw counts.
+    """
+    hi_ch = tot_ch = 0
+    hi_params = tot_params = 0
+    for _, n_out, k_in, k_hi in layers_info:
+        n_out = int(n_out)
+        k_in = int(k_in)
+        k_hi = int(k_hi)
+        hi_ch += k_hi
+        tot_ch += k_in
+        hi_params += n_out * k_hi
+        tot_params += n_out * k_in
+    frac_ch = hi_ch / max(tot_ch, 1)
+    frac_param = hi_params / max(tot_params, 1)
+    return {
+        "avg_fp8_ch": frac_ch,
+        "avg_fp8_param": frac_param,
+        "avg_linear_bits": 4.50 + 3.75 * frac_param,
+        "hi_ch": hi_ch,
+        "tot_ch": tot_ch,
+        "hi_params": hi_params,
+        "tot_params": tot_params,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Config plumbing (plan Task 6 Step 1): opt-in `rd_alloc` block reader.
 # ---------------------------------------------------------------------------
