@@ -765,6 +765,50 @@ torch::Tensor cd_single_nvfp4_gemm_prepacked(torch::Tensor A, torch::Tensor phys
   return D;
 }
 
+// ---- Single-phase MXFP8, activation SF PRE-interleaved (ATC27 Exp7 Part B) ----
+// Mirror of cd_single_nvfp4_gemm_prepacked with the MXFP8 collective in the
+// PHASE-1 slot: the Table-5 Row-1 "naive two-launch" baseline needs a pure
+// MXFP8 GEMM over the high slice as its second launch, consuming the SAME
+// prepacked buffers (packed A_hi bytes, interleaved pSFA_hi, load-time
+// physSFB_hi) the fused kernel's Phase-2 reads — so the high result is
+// numerically identical to the fused Phase-2 accumulation.
+// NOTE (design drift vs the EXP7 doc): ForkMX (the dual kernel's Phase-2) has
+// ClearAccum=false — a PHASE-1 collective must CLEAR the accumulator, so this
+// instantiates a ClearAccum=true fork of the SAME stock MXFP8 collective
+// (same CD_MX_STAGES/tile config; only the initial clear(accum) differs).
+using ForkMXP1 = ForkMma<StockMX, /*ClearAccum=*/true>;
+using FusedKernelMXSingle = codesign::CodesignFusedKernel<
+    Shape<int,int,int,int>, ForkMXP1, ForkNV, Epilogue,
+    cutlass::gemm::StaticPersistentScheduler, /*DualPhase=*/false>;
+using GemmSingleMX = cutlass::gemm::device::GemmUniversalAdapter<FusedKernelMXSingle>;
+
+torch::Tensor cd_single_mxfp8_gemm_prepacked(torch::Tensor A, torch::Tensor physSFA,
+                                             torch::Tensor B, torch::Tensor physSFB,
+                                             int64_t M, int64_t N, int64_t K, double alpha = 1.0) {
+  TORCH_CHECK(K % 32 == 0, "K%32");
+  A = A.contiguous(); B = B.contiguous();
+  physSFA = physSFA.contiguous(); physSFB = physSFB.contiguous();
+  auto dev = A.device();
+  auto stream = at::cuda::getCurrentCUDAStream(dev.index());
+  int Mi=(int)M, Ni=(int)N, Ki=(int)K;
+  auto D = torch::empty({M, N}, torch::TensorOptions().dtype(CD_OUT_TORCH_DTYPE).device(dev));
+  auto mx_args = make_mainloop_args_pre<ForkMXP1, BSConfigMX>(A, physSFA, B, physSFB, Mi, Ni, Ki);
+
+  typename GemmSingleMX::Arguments arguments;
+  arguments.mode = cutlass::gemm::GemmUniversalMode::kGemm;
+  arguments.problem_shape = {Mi, Ni, Ki, 1};
+  arguments.mainloop_nv = mx_args;   // phase-1 slot = the MX collective in this instantiation
+  arguments.K_high = 0;
+  arguments.epilogue = make_epi_args(D, Mi, Ni, (float)alpha);
+
+  cd_apply_sched_env(arguments.scheduler, Mi, Ni, Ki);
+  static GemmSingleMX gemm;
+  static torch::Tensor ws_cache;
+  static bool checked = false;
+  run_with_cached_ws(gemm, arguments, dev, stream, ws_cache, checked, "single_mx_pre");
+  return D;
+}
+
 static std::string cd_compat_report() {
   using AccNV = typename ForkNV::ElementAccumulator;
   using AccMX = typename ForkMX::ElementAccumulator;
@@ -796,6 +840,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("alpha") = 1.0);
   m.def("single_nvfp4_gemm_prepacked", &cd_single_nvfp4_gemm_prepacked,
         "single-format NVFP4 (Phase-2 skipped at compile time), activation SF pre-interleaved; the K_high==0 pure-NVFP4 route reusing the fused kernel's tuned NVFP4 Phase-1",
+        pybind11::arg("A"), pybind11::arg("physSFA"), pybind11::arg("B"), pybind11::arg("physSFB"),
+        pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("alpha") = 1.0);
+  m.def("single_mxfp8_gemm_prepacked", &cd_single_mxfp8_gemm_prepacked,
+        "single-format MXFP8 (MX collective in the phase-1 slot, Phase-2 skipped at compile time), activation SF pre-interleaved; the ATC27 Exp7 Part B naive-two-launch high-slice GEMM consuming the fused kernel's prepacked A_hi/pSFA_hi/physSFB_hi buffers",
         pybind11::arg("A"), pybind11::arg("physSFA"), pybind11::arg("B"), pybind11::arg("physSFB"),
         pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("alpha") = 1.0);
   m.def("fused_gemm", &cd_fused_gemm, "dual-format fused GEMM; efficient per-call activation-SF interleave + cached workspace");

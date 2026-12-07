@@ -395,6 +395,11 @@ class MixedQuantLinear(nn.Module):
         # carried on the fused-GEMM epilogue alpha so D = g*(A@B). 1.0 = single-level.
         # The decode-GEMV path folds g into its FP32 scales (S_*_dec) instead.
         self.g_w = float(getattr(packed, "g_w", 1.0))
+        # ATC27 Exp7 Part B: read-only measured two-launch baseline (Table 5
+        # Row 1). Env read ONCE here (mirrors load_decode_gemv's
+        # PROMIX_DECODE_GEMV); default OFF => zero impact on production.
+        # Static bool => capture-safe branch (same pattern as every route).
+        self._naive_two_launch = os.environ.get("PROMIX_NAIVE_TWO_LAUNCH", "0") == "1"
         # packed buffers (registered so .to(device) moves them)
         self.register_buffer("W_lo_packed", packed.W_lo_packed)
         self.register_buffer("physSFB_lo", packed.physSFB_lo)
@@ -757,11 +762,52 @@ class MixedQuantLinear(nn.Module):
             D = D + self.bias.to(D.dtype)
         return D
 
+    def _forward_naive_two_launch(self, x2d, in_shape, M):
+        """ATC27 Exp7 Part B measured 'naive two-launch' baseline (Table 5
+        Row 1). Unfused pack + separate NVFP4 (low) / MXFP8 (high) GEMM
+        launches + HBM elementwise add. Branches ONLY on static
+        self.is_pure_nvfp4 / self.K_high -> CUDA-graph + torch.compile safe
+        (runs inside the opaque promix_linear op; same pattern as every route).
+
+        Numerics note: fused does g*(acc_lo+acc_hi) in ONE epilogue; two-launch
+        does round(g*acc_lo)+round(g*acc_hi) — algebraically equal, cosine ~1.0
+        (bf16-store + fp16-cast numerics class, same as Row 2)."""
+        # (1) unfused activation prep: TWO independent pack launches (qpf path).
+        #     Row-1 env sets PROMIX_QPFM=0 so _pack_activation already takes the
+        #     two-launch qpf branch; assert to make the baseline explicit.
+        assert self._qpfm is None, "naive two-launch requires PROMIX_QPFM=0"
+        A_lo, pSFA_lo, A_hi, pSFA_hi = self._pack_activation(x2d)
+
+        if self.is_pure_nvfp4:                         # K_high==0: ONE NVFP4 GEMM
+            Y = self._cd.single_nvfp4_gemm_prepacked(  # (no empty kernel -> fair)
+                A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
+                M, self.N, self.K_low_pad, self.g_w)   # bf16 [M,N], g in alpha
+        else:                                          # mixed: TWO GEMMs + HBM add
+            # Launch 1: NVFP4 low slice (g folded via epilogue alpha)
+            Y_lo = self._cd.single_nvfp4_gemm_prepacked(
+                A_lo, pSFA_lo, self.W_lo_packed, self.physSFB_lo,
+                M, self.N, self.K_low_pad, self.g_w)   # bf16 [M,N]
+            # Launch 2: MXFP8 high slice (g folded via epilogue alpha)
+            Y_hi = self._cd.single_mxfp8_gemm_prepacked(
+                A_hi, pSFA_hi, self.W_hi_bytes, self.physSFB_hi,
+                M, self.N, self.K_high_pad, self.g_w)  # bf16 [M,N]
+            # Launch 3: HBM elementwise add
+            Y = Y_lo + Y_hi
+        D = Y.to(self.out_dtype)                       # bf16 -> fp16 (Row-2 numerics class)
+        if self.bias is not None:
+            D = D + self.bias.to(D.dtype)
+        return D.reshape(*in_shape[:-1], self.N)
+
     def forward(self, x):
         """x: (..., K) -> (..., N). Flattens leading dims to M for the GEMM."""
         in_shape = x.shape
         x2d = x.reshape(-1, in_shape[-1])          # keep dtype (kernel reads fp16/bf16/fp32)
         M = x2d.shape[0]
+        if self._naive_two_launch:                 # ATC27 Exp7 Part B: Table 5 Row 1
+            # BEFORE marlin/gemv so the baseline is pure two-launch GEMM (the
+            # Row-1 env also disables those routes: DECODE_GEMV=0, MARLIN
+            # unset, SMALLM=0, SPLITK=0, CAST_FOLD=0).
+            return self._forward_naive_two_launch(x2d, in_shape, M)
         # Pure-NVFP4 (K_high==0) has no decode-GEMV (its weight-high buffers are
         # empty); route M==1 through the single-phase prefill GEMM (correct, just
         # not the bandwidth-optimized decode kernel).
