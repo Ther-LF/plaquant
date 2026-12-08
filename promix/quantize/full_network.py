@@ -386,6 +386,11 @@ def wire_real_kernel(model, packed, nv, mx, cd, qpf=None, dg=None, out_dtype=tor
         # its own bias handling) — the decision is per forward, see MixedQuantLinear.
         mql.bias_in_epilogue = bool(cd_bias is not None)
         wrapper.module = mql
+        # Release the original FP16 nn.Linear weight/bias references held on the
+        # ActQuantWrapper itself so model.to(DEV) does not move an extra 64 GB
+        # copy of dead FP16 weights onto GPU alongside the packed buffers.
+        wrapper.weight = None
+        wrapper.bias = None
         wrapper.quantizer.bits = 16  # disable fake-quant; real quant is inside mql
         wrapper._inner_kwargs = set()  # MixedQuantLinear.forward(x) only
         # Fused down_proj producer path (SwiGLU + Hadamard + pack, one kernel):
@@ -485,6 +490,11 @@ def wire_real_kernel_inplace(model, nv, mx, cd, high_fraction=0.125,
                                hpk28=hpk28, had28=had28)
         mql.bias_in_epilogue = bool(cd_bias is not None)
         wrapper.module = mql
+        # Release the original FP16 nn.Linear weight/bias references held on the
+        # ActQuantWrapper itself so model.to(DEV) does not move an extra 64 GB
+        # copy of dead FP16 weights onto GPU alongside the packed buffers.
+        wrapper.weight = None
+        wrapper.bias = None
         wrapper.quantizer.bits = 16
         wrapper._inner_kwargs = set()
         if ((hpk is not None or hpk28 is not None) and short == "down_proj" and dg is None
