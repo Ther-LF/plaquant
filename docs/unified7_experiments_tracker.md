@@ -1,7 +1,7 @@
 # 统一 7-Projection AdaMix 正式实验进度登记表（ATC 2027）
 
 > **定稿时间**：2026-12-08（与用户逐项确认对齐 [2026-12-08-atc27-unified7-experiment-plan.md](superpowers/specs/2026-12-08-atc27-unified7-experiment-plan.md)、`introduction.tex`、`evaluation.tex`）
-> **最后更新**：2026-12-08 19:15 CST
+> **最后更新**：2026-12-08 20:46 CST
 > **状态标记**：`✅` 已完成（通过核验） / `🔄` 运行中 / `⬜` 待跑 / `♻️` 复用已有同口径数据（无需重跑）
 > **统一配方（全 7 模型 & 全消融零特调）**：7/7 投影统一（`R1 b=512`, `R2 b_h=32`, `o_proj` 16×32 打包进同一全局 $\Delta D$ 池、无 `clamp_chosen`、`q/k/v` & `gate/up` 原子绑定）、参数加权 `avg_linear_bits = 4.50 + 3.75 × avg_fp8_param ∈ [4.50, 8.25]`、`gptq_nsamples=512, percdamp=0.01, WEIGHT_MSE_STEPS=7, ACT_MSE_STEPS=3/2, WEIGHT_2LEVEL=1`、纯单副本 Serving（`PROMIX_DECODE_GEMV=0`）。
 > **预算网格（两档分批跑齐）**：
@@ -26,10 +26,10 @@
 | **Qwen3-8B** | KV16 | `7/7 ✅` | MMLU `7/7 ✅` · 0-shot `7/7 ✅` | `0/7 🔄` | 第一批全完（`MMLU 71.34%→74.68%` vs BF16 `74.93%`）；GPU 7 排队补齐十进制 7 点 |
 | **Qwen3-8B** | KV4 | `7/7 ✅` | MMLU `0/7 🔄`（GPU 7 排队中） | `0/7 🔄` | Wiki/C4 全完；GPU 7 紧接 1B 补齐 KV4 全量 MMLU + 十进制 7 点 |
 | **Qwen3-14B** | KV16 | `7/7 ✅` | MMLU `7/7 ✅` · 0-shot `7/7 ✅` | `0/7 ⬜` | **第一批 7/7 全完**（`r=1.0: wiki=8.711, MMLU=78.69%, zs=73.34%` vs BF16 `78.80%/73.73%`） |
-| **Qwen3-14B** | KV4 | `0/7 🔄` | MMLU `0/7 🔄`（含全量 MMLU） | `0/7 ⬜` | **GPU 0 正在跑 `r=0.0..1.0` KV4（含全量 `14,042` MMLU）** |
-| **Qwen3-32B** | KV16 | `1/7 🔄` | MMLU `1/7 🔄` · 0-shot `1/7 🔄` | `0/7 ⬜` | **GPU 1 正跑 `r=0.05`（`r=0.0 MMLU=80.17%`）；GPU 5 跑完 Qwen3 peers 接反向车道 `r=1.0..0.25` (`bs=1`)** |
+| **Qwen3-14B** | KV4 | `2/7 🔄` | MMLU `2/7 🔄`（含全量 MMLU） | `0/7 ⬜` | **GPU 0 已完 `r=0.0 (76.60%)` & `r=0.05 (77.47%)`，正跑 `r=0.125`** |
+| **Qwen3-32B** | KV16 | `2/7 🔄` | MMLU `2/7 🔄` · 0-shot `2/7 🔄` | `0/7 ⬜` | **GPU 1 已完 `r=0.0 (80.17%)` & `r=0.05 (80.78%/zs 74.04%)`，正跑 `r=0.125` (GPTQ L30/64)；GPU 5 接反向车道** |
 | **Qwen3-32B** | KV4 | `0/7 ⬜` | MMLU `0/7 ⬜`（含全量 MMLU） | `0/7 ⬜` | GPU 5 接续（`--mmlu --batch_size 1`） |
-| **Llama-3-70B-Instruct** | KV16 | `1/7 🔄` | MMLU `lim25` `1/7 🔄` · 0-shot `1/7 🔄` | `0/7 ⬜` | **GPU 2, 3：`r=0.0` 全完（`wiki=26.96, c4=38.77, MMLU=28.70%, zs=47.33%` 纯 4-bit 崩塌），已用缓存 stats 进入 `r=0.05` GPTQ！** |
+| **Llama-3-70B-Instruct** | KV16 | `1/7 🔄` | MMLU `lim25` `1/7 🔄` · 0-shot `1/7 🔄` | `0/7 ⬜` | **GPU 2, 3：`r=0.0` 全完（`26.96/28.70%`），`r=0.05` GPTQ 已至 Layer 64/80！** |
 | **Llama-3-70B-Instruct** | KV4 | `0/7 ⬜` | MMLU `lim25` `0/7 ⬜` | `0/7 ⬜` | Tier-2 排队中（`rd_scale70b_lmeval.py` 带 `lim25` MMLU） |
 
 ---
@@ -44,7 +44,7 @@
 | **Llama-3 (`1B/3B/8B`)** | BF16 同 harness 锚点 | Wiki + C4 + 全量 `14,042` MMLU + 0-shot | `✅` | `1B: 13.16 / 45.34% / 59.33%`；`3B: 7.81 / 56.11% / 68.09%`；`8B: 6.14 / 65.28% / 73.33%` |
 | **Qwen3-8B** | BF16 锚点 | Wiki + C4 + 全量 `14,042` MMLU + 0-shot | `✅` | `wiki=9.7247, MMLU=74.93%, zs=70.41%` |
 | **Qwen3-14B** | BF16 锚点 | Wiki + C4 + 全量 `14,042` MMLU + 0-shot | `✅` | `MMLU=78.80%` |
-| **Qwen3-32B** | BF16 锚点 | Wiki + C4 + 全量 `14,042` MMLU + 0-shot | `🔄` | **GPU 5 运行中**（vLLM 后端） |
+| **Qwen3-32B** | BF16 锚点 | Wiki + C4 + 全量 `14,042` MMLU + 0-shot | `🔄` | **GPU 5 全量 MMLU 已完，0-shot 已至 31%（~13 min 完）**（`wiki=7.607, c4=10.781`） |
 | **Qwen3 (`8B/14B/32B`)** | `FP8 W8A8`（`Qwen3-32B-fp8` 已量化完成 ✅）+ `NVFP4` | Wiki + C4 + **全量 `14,042` MMLU** + 0-shot（vLLM 后端） | `🔄` | **GPU 5 运行中**（`Qwen3-32B-fp8` 已 77s 生成，正在批量测全量 7 模型） |
 | **Qwen3 (`8B/14B/32B`)** | `QuaRot / ResQ / MicroMix` | 旧实测崩塌/不支持记录 | `♻️` | 复用 `docs/rd_atc27_qwen_backfill/` |
 
@@ -64,7 +64,7 @@
 | **Pro6000 (SM120)** | 外部 Serving 对手（`FP8/NVFP4/GPTQ/AWQ` + ShareGPT） | `3B & 8B`（`bs=64/128/256`，**去掉 `bs=16`**） | `♻️` | 复用 `docs/vllm_final_data/`（同栈 BF16 锚点差仅 `0.05%–0.91%`） |
 | **Spark GB10 (SM121a)** | `Llama-3.2-3B` 7 点统一导出 | `r ∈ {0.0..1.0}` + `SM121A_KLOW_ZERO_PASS` | `✅` | 7/7 导出全完（`cos=0.999999`） |
 | **Spark GB10 (SM121a)** | `Llama-3.2-3B` 单次启动 5-way + 7 点 Serving + 门控 | `boot_id=de09c9e5-681a-4c8a-b28b-795500f07782` | `✅` | **26/26 JSON 全完并已同步本地**！`r=0.125`: Prefill `1.39×`, QServe `b128` `1.24×`, TPOT `59.91 vs 73.94 ms`; `gate_t0` `112/112 PASS`, `gate_t2 |ΔPPL|=0.0093 (r=0.125) / 0.0015 (r=1.0)` |
-| **Spark GB10 (SM121a)** | 同 `boot_id` KDA-4 `fk` 开关核验 | `PROMIX_FK=0` vs `PROMIX_FK=1` (`pm3b_7proj_r0.125`) | `🔄` | **同一 `boot_id` 下正在运行中**（~10 min 完） |
+| **Spark GB10 (SM121a)** | 同 `boot_id` KDA-4 `fk` 开关核验 | `PROMIX_FK=0` vs `PROMIX_FK=1` (`pm3b_7proj_r0.125`) | `✅` | **同一 `boot_id` 完成并已同步本地（总计 28/28 JSON）**！`fk: TPOT 58.09 vs nofk 58.57 ms` |
 
 ---
 
@@ -74,10 +74,10 @@
 |---|---|---|---|---|
 | **A1** | 算法模块累加消融（表 4） | `3B @ r=0.125` 逐组件累加（RTN → +GPTQ → +Ring → +Uniform → +Global ΔD → +MSE） | `🔄` | **GPU 4 队列中**（`ablation/3b_a1_*.json`） |
 | **A2** | 分配策略对比（EXP6） | `3B & 8B` `measured (ΔD)` vs `global_var` vs `var_uniform` 7 点全量 MMLU + Wiki + C4 | `✅` | **3B 14/14 + 8B 14/14 全部完成！** `8B r=0.05: measured 6.702/61.39%` 大幅领先 `var_uniform 7.433/59.60%` |
-| **A3** | 环宽 `b` 敏感度（EXP4 / 表 6） | `3B & 8B @ r=0.125` 扫 `b ∈ {32, 64, 128, 256, 512}` | `64..512 ✅` · `b=32 🔄` | **GPU 4 队列中**（`exp4/{3b,8b}_b32_r0.125.json`） |
+| **A3** | 环宽 `b` 敏感度（EXP4 / 表 6） | `3B & 8B @ r=0.125` 扫 `b ∈ {32, 64, 128, 256, 512}` | `3B ✅` · `8B b=32 🔄` | `3B: b=32 (8.303) / 64 (8.342) / 128 (8.284) / 256 (8.276) / 512 (8.267)`；GPU 4 正跑 `8B b=32` |
 | **A4** | 零 gather 与分头分布（EXP8） | 6 模型 zero-gather 率 + `o_proj` `0/4..4/4` 分头分布 | `✅` | `/home/luofan/unified7_eval/exp8/`（6/6 全完） |
-| **A5** | 系统优化累加消融（表 5） | `3B & 8B @ r=0.125` 5 行全实测（Row 1 naive → Row 2–5 融合/分发/split-K/epilogue） | Row 2–5 `✅` · Row 1 `🔄` | **GPU 4 正在跑 Row 1 naive**（修复 LUT 设备缓存 `61e142d`，CUDA graph 捕获通过！） |
-| **A6** | **`o_proj` 头内敏感度（Motivation）+ `b_h=32 vs 128`** | ① 原始未旋转 `o_proj` 头内 4×32 子带 $\Delta D$ 分布；② `Qwen3-8B` & `8B` 对比 `b_h=32` vs `128` | ① `✅` · ② `🔄` | ① `raw_oproj_head_sensitivity.json ✅`（top-32 占 `49.9%–54.5%`）；② **GPU 4 队列中** |
+| **A5** | 系统优化累加消融（表 5） | `3B & 8B @ r=0.125` 5 行全实测（Row 1 naive → Row 2–5 融合/分发/split-K/epilogue） | `✅` | **10/10 全部完成！** `3B TPOT 84.31→11.54 ms (7.3×)`；`8B TPOT 123.77→16.51 ms (7.5×)` |
+| **A6** | **`o_proj` 头内敏感度（Motivation）+ `b_h=32 vs 128`** | ① 纯通道级 `o_proj` 头内 $\Delta D$ 累计分布；② `Qwen3-8B` & `8B` 对比 `b_h=32` vs `128` | ① `✅` · ② `🔄` | ① `raw_oproj_channel_concentration.json ✅`（top-25% 通道占 `37.6%–40.5%`, 头间 `3.0×–3.7×`）；② **GPU 4 队列中** |
 | **A7** | 校准种子稳定性 + 开销/显存表（表 7） | `3B @ r=0.125` 3 个 seed（`0, 1, 2`）+ 单副本显存/磁盘字节 & 离线耗时汇总 | `🔄` | **GPU 4 队列中**（`ablation/3b_r0.125_seed{1,2}.json`） |
 
 ---
