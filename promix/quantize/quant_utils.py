@@ -913,6 +913,28 @@ def _mse_best_scale_act_fast(blk: torch.Tensor, cands) -> torch.Tensor:
 
 
 
+_FP8_E4M3_POS_CACHE = {}
+_FP4_E2M1_POS_CACHE = {}
+
+
+def _fp8_e4m3_pos_tensor(device) -> torch.Tensor:
+    key = torch.device(device)
+    t = _FP8_E4M3_POS_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(_FP8_E4M3_POS, device=key, dtype=torch.float32)
+        _FP8_E4M3_POS_CACHE[key] = t
+    return t
+
+
+def _fp4_e2m1_pos_tensor(device) -> torch.Tensor:
+    key = torch.device(device)
+    t = _FP4_E2M1_POS_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(FP4_E2M1_POS, device=key, dtype=torch.float32)
+        _FP4_E2M1_POS_CACHE[key] = t
+    return t
+
+
 def _e8m0_round_up(scale: torch.Tensor) -> torch.Tensor:
     """Round positive scale UP to nearest power-of-2 (E8M0 representation).
 
@@ -925,12 +947,12 @@ def _e8m0_round_up(scale: torch.Tensor) -> torch.Tensor:
     # already a power of 2.
     log2 = torch.log2(scale.clamp_min(torch.finfo(scale.dtype).tiny))
     exp_up = torch.ceil(log2)
-    chosen = torch.pow(torch.tensor(2.0, device=scale.device, dtype=scale.dtype), exp_up)
+    chosen = torch.exp2(exp_up)
     # Edge case: scale == 0 -> chosen = smallest representable (2^-127)
     chosen = torch.where(
         scale > 0,
         chosen,
-        torch.tensor(2.0 ** -127, device=scale.device, dtype=scale.dtype),
+        torch.full_like(chosen, 2.0 ** -127),
     )
     return chosen
 
@@ -1124,13 +1146,13 @@ def act_block_scale_nvfp4_blocks(x_blk):
     quantize_nvfp4_spec(frozen_scale=...) yields codes+SF value-identical to the
     fused path. Used by fake_quantize_nvfp4 AND the Row-1 naive baseline so both
     quantize the activation with the EXACT same scale (ATC27 Exp7 Part B)."""
-    fp8_e4m3_values = torch.tensor(_FP8_E4M3_POS, device=x_blk.device, dtype=torch.float32)
+    fp8_e4m3_values = _fp8_e4m3_pos_tensor(x_blk.device)
     block_max = x_blk.abs().amax(dim=-1, keepdim=True)
     ideal_scale = (block_max / FP4_E2M1_MAX).clamp_min(2.0 ** -9)
     base_scale = _ceil_to_value(ideal_scale, fp8_e4m3_values)
     if not ACT_MSE_SCALE_SEARCH:
         return base_scale
-    fp4_values_pos = torch.tensor(FP4_E2M1_POS, device=x_blk.device, dtype=torch.float32)
+    fp4_values_pos = _fp4_e2m1_pos_tensor(x_blk.device)
     cur = base_scale
     cands = [cur]
     for _ in range(ACT_MSE_STEPS):

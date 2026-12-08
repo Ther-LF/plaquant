@@ -72,7 +72,7 @@ def quantize_nvfp4_spec(x, block=16, frozen_scale=None, global_scale=None):
     else:
         bmax = xf.abs().amax(-1, keepdim=True)
         ideal = (bmax / qu.FP4_E2M1_MAX).clamp_min(2.0 ** -9)
-        e4m3 = torch.tensor(qu._FP8_E4M3_POS, device=dev, dtype=torch.float32)
+        e4m3 = qu._fp8_e4m3_pos_tensor(dev)
         scale = qu._ceil_to_value(ideal, e4m3)                  # (R,nb,1) grid value
     if global_scale is not None:
         gs = float(global_scale)
@@ -82,7 +82,7 @@ def quantize_nvfp4_spec(x, block=16, frozen_scale=None, global_scale=None):
     else:
         sf = scale.to(torch.float8_e4m3fn).view(torch.uint8).reshape(R, K // block).contiguous()
     xs = (xf / scale).clamp(-qu.FP4_E2M1_MAX, qu.FP4_E2M1_MAX)
-    fp4 = torch.tensor(qu.FP4_E2M1_POS, device=dev, dtype=torch.float32)
+    fp4 = qu._fp4_e2m1_pos_tensor(dev)
     qsigned = qu._round_to_nearest_value(xs, fp4)               # signed grid value
     absidx = (qsigned.abs().unsqueeze(-1) == fp4.view(1, 1, 1, -1)).float().argmax(-1)
     code = absidx.to(torch.uint8)
@@ -127,7 +127,7 @@ def quantize_mxfp8_spec(x, block=32, frozen_scale=None, global_scale=None):
         exp = torch.log2(scale).round().to(torch.int32)
         sf = (exp + 127).clamp(0, 254).to(torch.uint8).reshape(R, K // block).contiguous()
     xs = (xf / scale).clamp(-qu.FP8_E4M3_MAX, qu.FP8_E4M3_MAX)
-    e4m3 = torch.tensor(qu._FP8_E4M3_POS, device=dev, dtype=torch.float32)
+    e4m3 = qu._fp8_e4m3_pos_tensor(dev)
     qsigned = qu._round_to_nearest_value(xs, e4m3)
     deq = (qsigned * scale).reshape(R, K)
     bytes_ = qsigned.to(torch.float8_e4m3fn).view(torch.uint8).reshape(R, K).contiguous()
