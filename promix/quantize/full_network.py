@@ -439,6 +439,79 @@ def wire_real_kernel(model, packed, nv, mx, cd, qpf=None, dg=None, out_dtype=tor
     return n
 
 
+def wire_real_kernel_inplace(model, nv, mx, cd, high_fraction=0.125,
+                             quantizers=None, qpf=None, dg=None,
+                             out_dtype=torch.float16, qpfm=None, hpk=None,
+                             cd_bias=None, arn=None, norm_pack=False,
+                             hpk28=None, had28=None, verbose=False):
+    """Stream-pack and wire every target Linear ONE AT A TIME in place.
+
+    Avoids holding both the full BF16 model and all float32 ``W_deq`` buffers
+    simultaneously on GPU (critical for 32B+ models on a single 96 GB GPU:
+    peak VRAM drops from >160 GB to the compressed 4.5-8.25 bit footprint).
+    Produces bit-identical ``MixedQuantLinear`` modules to
+    ``pack_all_targets`` + ``wire_real_kernel``.
+    """
+    if quantizers is None:
+        quantizers = getattr(model, "_gptq_quantizers", None)
+    nfrozen = 0
+    n = 0
+    include_dec = (dg is not None)
+    for name, short, wrapper in iter_target_wrappers(model):
+        W = wrapper.module.weight.data
+        if not W.is_cuda and torch.cuda.is_available():
+            W = W.cuda()
+        K = W.shape[1]
+        K_low, K_high = _khigh_for(wrapper, K, high_fraction)
+        bias = getattr(wrapper.module, "bias", None)
+        bias = None if bias is None else bias.data.to(W.device)
+        nv_scale, mx_scale, g_scale = _frozen_scales_for(name, quantizers)
+        nv_scale = (None if (K_low == 0 or nv_scale is None or nv_scale.numel() == 0)
+                    else nv_scale.to(W.device))
+        mx_scale = (None if (K_high == 0 or mx_scale is None or mx_scale.numel() == 0)
+                    else mx_scale.to(W.device))
+        if nv_scale is not None or mx_scale is not None:
+            nfrozen += 1
+        pk = pack_weight_mixed(
+            W, K_low, K_high, nv, mx, cd, bias=bias,
+            frozen_nvfp4_scale=nv_scale,
+            frozen_mxfp8_scale=mx_scale,
+            global_scale=g_scale,
+            include_deq=False,
+            include_dec=include_dec,
+        )
+        mql = MixedQuantLinear(pk, nv, mx, cd, out_dtype=out_dtype, qpf=qpf, dg=dg,
+                               qpfm=qpfm, hpk=hpk, cd_bias=cd_bias, arn=arn,
+                               hpk28=hpk28, had28=had28)
+        mql.bias_in_epilogue = bool(cd_bias is not None)
+        wrapper.module = mql
+        wrapper.quantizer.bits = 16
+        wrapper._inner_kwargs = set()
+        if ((hpk is not None or hpk28 is not None) and short == "down_proj" and dg is None
+                and pk.K_low > 0 and hasattr(mql, "forward_swiglu_pack")):
+            wrapper.fused_swiglu_had = True
+        if (norm_pack and arn is not None and dg is None and not wrapper.online_full_had
+                and pk.K_low > 0 and pk.K_high > 0
+                and short in ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")):
+            wrapper.norm_pack = True
+        if getattr(wrapper, "online_full_had", False):
+            wrapper.fold_had_scale = True
+        del W, pk, bias, nv_scale, mx_scale
+        n += 1
+        if verbose:
+            print(f"  wired {name:48s} N={mql.N:5d} K={mql.K:5d} "
+                  f"Kl={mql.K_low:5d} Kh={mql.K_high:4d}", flush=True)
+        if (n % 28 == 0) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    src = f"frozen-GPTQ-scale ({nfrozen}/{n})" if nfrozen else "RTN absmax"
+    print(f"wire_real_kernel_inplace: wired {n} Linears [{src}] "
+          f"(qpf={'on' if qpf else 'off'}, decode_gemv={'on' if dg else 'off'})",
+          flush=True)
+    if norm_pack and arn is not None and model is not None:
+        wire_norm_pack(model)
+    return n
+
+
 NORM_PACK_GROUPS = (
     # group id,              member projections (all read the SAME norm output), norm module
     ("input",   ("q_proj", "k_proj", "v_proj"),   "input_layernorm"),

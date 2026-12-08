@@ -242,7 +242,7 @@ def split_k(K, high_fraction=0.125):
 
 def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
                       frozen_nvfp4_scale=None, frozen_mxfp8_scale=None,
-                      global_scale=None):
+                      global_scale=None, include_deq=True, include_dec=True):
     """Pack a rotated+reordered weight ``W`` (N, K) into mixed NVFP4+MXFP8 buffers.
 
     Args:
@@ -342,32 +342,44 @@ def pack_weight_mixed(W, K_low, K_high, nv, mx, cd, bias=None,
         else:
             bytes_pack, SFB_hi_pack = bytes_hi, SFB_hi
         physSFB_hi = cd.prepack_sf_fp8_b(SFB_hi_pack.contiguous(), N, K_high_pad)
-        W_hi_dec = bytes_hi.contiguous()
-        S_hi_dec = (torch.exp2(SFB_hi.float() - 127.0) * g).contiguous()
+        if include_dec:
+            W_hi_dec = bytes_hi.contiguous()
+            S_hi_dec = (torch.exp2(SFB_hi.float() - 127.0) * g).contiguous()
+        else:
+            W_hi_dec = None
+            S_hi_dec = None
     else:
         K_high_pad = 0
         bytes_hi = torch.empty((N, 0), dtype=torch.uint8, device=dev)
         bytes_pack = bytes_hi
         physSFB_hi = torch.empty((0,), dtype=torch.uint8, device=dev)
         deq_hi = torch.empty((N, 0), dtype=torch.float32, device=dev)
-        W_hi_dec = torch.empty((N, 0), dtype=torch.uint8, device=dev)
-        S_hi_dec = torch.empty((N, 0), dtype=torch.float32, device=dev)
+        W_hi_dec = torch.empty((N, 0), dtype=torch.uint8, device=dev) if include_dec else None
+        S_hi_dec = torch.empty((N, 0), dtype=torch.float32, device=dev) if include_dec else None
 
-    W_deq = torch.cat([deq_lo, deq_hi], dim=-1).contiguous()
+    if include_deq:
+        W_deq = torch.cat([deq_lo, deq_hi], dim=-1).contiguous()
+    else:
+        W_deq = None
+    del deq_lo, deq_hi
 
     # decode-GEMV pack (reuse the already-computed spec codes/scales): row-major
     # 2-codes/byte NVFP4 (even k -> low nibble) + FP32 per-16 scale; FP8 bytes +
     # FP32 per-32 power-of-2 scale. dequant is bit-identical to W_deq above. The
     # decode GEMV streams raw FP32 scales, so the two-level global g is folded
     # directly into the stored FP32 effective scale (no epilogue needed there).
-    if K_low > 0:
-        N_, _ = codes_lo.shape
-        cl = codes_lo.view(N_, K_low // 2, 2)
-        W_lo_dec = (cl[:, :, 0] | (cl[:, :, 1] << 4)).to(torch.uint8).contiguous()
-        S_lo_dec = (SFB_lo.view(torch.float8_e4m3fn).float() * g).contiguous()
+    if include_dec:
+        if K_low > 0:
+            N_, _ = codes_lo.shape
+            cl = codes_lo.view(N_, K_low // 2, 2)
+            W_lo_dec = (cl[:, :, 0] | (cl[:, :, 1] << 4)).to(torch.uint8).contiguous()
+            S_lo_dec = (SFB_lo.view(torch.float8_e4m3fn).float() * g).contiguous()
+        else:
+            W_lo_dec = torch.empty((N, 0), dtype=torch.uint8, device=dev)
+            S_lo_dec = torch.empty((N, 0), dtype=torch.float32, device=dev)
     else:
-        W_lo_dec = torch.empty((N, 0), dtype=torch.uint8, device=dev)
-        S_lo_dec = torch.empty((N, 0), dtype=torch.float32, device=dev)
+        W_lo_dec = None
+        S_lo_dec = None
 
     # ATC27 Exp7 Part B: stash NATURAL per-block weight scales only when the
     # naive-two-launch baseline is enabled (zero production footprint otherwise).

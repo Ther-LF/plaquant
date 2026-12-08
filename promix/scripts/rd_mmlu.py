@@ -295,9 +295,10 @@ def main():
             from promix.eval.full_network_realkernel import load_kernels
             from promix.quantize import full_network as fn
             nv, mx, cd, qpf = load_kernels()
-            packed = fn.pack_all_targets(model, nv, mx, cd, verbose=False)
-            fn.wire_real_kernel(model, packed, nv, mx, cd, qpf=qpf)
-            del packed
+            fn.wire_real_kernel_inplace(model, nv, mx, cd, qpf=qpf, verbose=False)
+            if hasattr(model, "_gptq_quantizers"):
+                delattr(model, "_gptq_quantizers")
+            cleanup_memory()
             model.to(DEV)
             cleanup_memory()
             print(f"[{args.point}] real_kernel wired ({time.time()-t_rk:.1f}s)", flush=True)
